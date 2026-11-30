@@ -58,9 +58,17 @@ def test_mount_out_shapes():
         "source": "builtin",
         "along_offset_m": 1.7,
         "boresight_px": -19.0,
+        "sample_sign": -1,
     }
     out = mounts.mount_out(mounts.Resolved("date", P0414))
-    assert out == {"id": str(P0414.id), "name": "0414 安装", "source": "date", "along_offset_m": 1.78, "boresight_px": -49.8}
+    assert out == {
+        "id": str(P0414.id),
+        "name": "0414 安装",
+        "source": "date",
+        "along_offset_m": 1.78,
+        "boresight_px": -49.8,
+        "sample_sign": -1,
+    }
 
 
 def test_apply_mount_copies_values_and_name():
@@ -69,6 +77,7 @@ def test_apply_mount_copies_values_and_name():
         "bands": [1, 2],
         "along_offset_m": 1.78,
         "boresight_px": -49.8,
+        "sample_sign": -1,
         "mount_profile": {"id": str(P0414.id), "name": "0414 安装", "source": "manual"},
     }
 
@@ -78,7 +87,7 @@ def test_apply_mount_builtin_leaves_values_to_worker():
     assert params == {"gsd_m": 0.04, "mount_profile": {"source": "builtin"}}
 
 
-@pytest.mark.parametrize("key", ["along_offset_m", "boresight_px", "mount_profile"])
+@pytest.mark.parametrize("key", ["along_offset_m", "boresight_px", "sample_sign", "mount_profile"])
 def test_job_cannot_carry_mount_fields(key):
     with pytest.raises(HTTPException) as exc:
         mounts.apply_mount({key: 1}, mounts.Resolved("builtin"))
@@ -122,7 +131,13 @@ def test_create_profile_takes_values_from_the_run(monkeypatch):
         db, SETTINGS, USER, run_id=run.id, run_token=_token(run), name="  0419 安装 ", effective_from=date(2026, 4, 19)
     )
     assert row.name == "0419 安装" and row.effective_from == date(2026, 4, 19)
-    assert (row.along_offset_m, row.boresight_px, row.along_se_m, row.boresight_se_px) == (1.31, -30.3, 0.2, 3.1)
+    assert (row.along_offset_m, row.boresight_px, row.along_se_m, row.boresight_se_px, row.sample_sign) == (
+        1.31,
+        -30.3,
+        0.2,
+        3.1,
+        -1,
+    )
     assert row.flights == ["FigSpec_260419_132008"] and row.created_by == 7
     db.add.assert_called()
 

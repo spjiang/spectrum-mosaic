@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -18,7 +18,7 @@ import {
 import { api, type PushbroomCalibrationTask, type PushbroomFlightItem } from "../../../api";
 import { formatJobDateTime } from "../../../jobTime";
 import FlightPickList from "./FlightPickList";
-import { flightDay, formatDuration, meters, pixels } from "../labels";
+import { flightDay, formatDuration, meters, pixels, sampleSign } from "../labels";
 
 /** 表格按内容收窄列宽，避免中间空一大段 */
 const compactCell = () => ({ style: { whiteSpace: "nowrap" as const, width: "1%" } });
@@ -42,6 +42,16 @@ function defaults(run: PushbroomCalibrationTask, flights: PushbroomFlightItem[])
   const day = days[0] || "";
   const short = day && day.length >= 10 ? `${day.slice(5, 7)}${day.slice(8, 10)}` : "";
   return { effective_from: day, name: short ? `${short} 安装` : "" };
+}
+
+function useNow(active: boolean) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return now;
 }
 
 function perFlightLines(run: PushbroomCalibrationTask) {
@@ -68,21 +78,25 @@ function RunResult({
   const [form] = Form.useForm<SaveValues>();
   const [saving, setSaving] = useState(false);
   const combined = run.result?.combined;
+  const now = useNow(run.status === "running");
 
   if (run.status === "running") {
-    const since = run.created_at ? (Date.now() - Date.parse(run.created_at)) / 1000 : null;
+    const started = run.created_at ? Date.parse(run.created_at) : NaN;
+    const since = Number.isFinite(started) ? (now - started) / 1000 : null;
     return (
-      <Card size="small" className="pb-mounts-step-card">
-        <Flex align="center" gap={16} wrap="wrap">
-          <Spin />
-          <Flex vertical gap={4}>
-            <Typography.Text strong>正在标定</Typography.Text>
-            <Typography.Text type="secondary">{run.flights.join("、")}</Typography.Text>
-            <Typography.Text type="secondary">
-              已用 {formatDuration(since)}。可以切换页签或离开本页，计算在后台继续。
-            </Typography.Text>
-          </Flex>
+      <Card size="small" title="正在标定" className="pb-mounts-step-card">
+        <Flex align="flex-start" gap={16} wrap="wrap">
+          <Spin style={{ marginTop: 4 }} />
+          <Descriptions size="small" column={1} style={{ flex: 1, minWidth: 240 }}>
+            <Descriptions.Item label="架次">{run.flights.join("、")}</Descriptions.Item>
+            <Descriptions.Item label="开始时间">{formatJobDateTime(run.created_at)}</Descriptions.Item>
+            <Descriptions.Item label="已进行">{formatDuration(since)}</Descriptions.Item>
+            <Descriptions.Item label="当前步骤">航带配准，计算沿航向偏移和狭缝中心</Descriptions.Item>
+          </Descriptions>
         </Flex>
+        <Typography.Paragraph type="secondary" style={{ margin: "12px 0 0" }}>
+          计算在后台继续。可以切换页签或离开本页，完成后再回到这里看结果。
+        </Typography.Paragraph>
       </Card>
     );
   }
@@ -139,9 +153,10 @@ function RunResult({
   return (
     <Flex vertical gap={16}>
       <Card size="small" title="标定结果（只读）" className="pb-mounts-step-card">
-        <Descriptions size="small" column={{ xs: 1, sm: 2 }} bordered>
+        <Descriptions size="small" column={1} bordered>
           <Descriptions.Item label="沿航向偏移">{meters(combined.along_offset_m, combined.along_se_m)}</Descriptions.Item>
           <Descriptions.Item label="狭缝中心偏置">{pixels(combined.boresight_px, combined.boresight_se_px)}</Descriptions.Item>
+          <Descriptions.Item label="像元方向">{sampleSign(combined.sample_sign)}</Descriptions.Item>
         </Descriptions>
         <Table
           className="pb-mounts-table"
@@ -159,7 +174,7 @@ function RunResult({
       {run.run_token ? (
         <Card size="small" title="保存为安装配置" className="pb-mounts-step-card">
           <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
-            名称和生效日期可以改；两个安装参数不能手填，只能来自上面的标定结果。生效日期表示：从这个飞行日起，未手动指定的架次会优先用这组值。
+            名称和生效日期可以改。沿航向偏移、狭缝中心和像元方向只能来自上面的标定结果。生效日期表示：从这个飞行日起，未手动指定的架次会优先用这组值。
           </Typography.Paragraph>
           <Form<SaveValues> key={run.id} form={form} layout="vertical" style={{ maxWidth: 420 }} initialValues={defaults(run, flights)} onFinish={save}>
             <Form.Item name="name" label="配置名称" rules={[{ required: true, whitespace: true, message: "请填写名称" }]}>
@@ -197,9 +212,12 @@ export default function CalibrationPanel({
   const [currentId, setCurrentId] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
   const [pickOpen, setPickOpen] = useState(true);
+  const followedRun = useRef<string | null>(null);
+  const revealed = useRef(false);
 
-  const busy = runs.some((r) => r.status === "running");
-  const current = runs.find((r) => r.id === currentId) ?? runs[0] ?? null;
+  const running = runs.find((r) => r.status === "running") ?? null;
+  const busy = Boolean(running);
+  const current = runs.find((r) => r.id === currentId) ?? running ?? runs[0] ?? null;
 
   const stepIndex = useMemo(() => {
     if (!current) return 0;
@@ -262,8 +280,21 @@ export default function CalibrationPanel({
   }));
 
   useEffect(() => {
-    if (runs.length && currentId === null) setCurrentId(runs[0].id);
-  }, [runs, currentId]);
+    if (running && followedRun.current !== running.id) {
+      followedRun.current = running.id;
+      setCurrentId(running.id);
+      setPickOpen(false);
+      return;
+    }
+    if (!runs.length) return;
+    if (!revealed.current) {
+      revealed.current = true;
+      setCurrentId(runs[0].id);
+      setPickOpen(false);
+      return;
+    }
+    if (currentId === null) setCurrentId(runs[0].id);
+  }, [runs, currentId, running]);
 
   return (
     <Flex vertical gap={16} className="pb-mounts-new">
@@ -274,7 +305,7 @@ export default function CalibrationPanel({
         className="pb-mounts-steps"
       />
 
-      {(pickOpen || stepIndex === 0) && (
+      {!busy && (pickOpen || stepIndex === 0) && (
         <Card size="small" title="第 1 步：选择标定架次" className="pb-mounts-step-card">
           <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
             勾选同一次相机安装、且有往返航带的架次（最多 {MAX_FLIGHTS} 个）。每个架次大约 1 分钟。拆装前后的架次不要放在同一次标定里。
@@ -294,7 +325,7 @@ export default function CalibrationPanel({
         </Card>
       )}
 
-      {(current || runs.length > 0) && !pickOpen ? (
+      {(current || runs.length > 0) && (!pickOpen || busy) ? (
         <Flex vertical gap={12}>
           <Flex justify="space-between" align="center" wrap="wrap" gap={8}>
             <Typography.Text strong>{stepIndex >= 2 ? "第 3 步：确认并保存" : "第 2 步：标定结果"}</Typography.Text>

@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Button, Flex, Form, Input, Modal, Space, Table, Typography, message } from "antd";
 import { api, type PushbroomMount } from "../../../api";
 import { formatJobDateTime } from "../../../jobTime";
-import { meters, pixels } from "../labels";
+import { meters, pixels, sampleSign } from "../labels";
 import { matchMountKeyword, mountsTablePagination } from "./listTools";
 
 type EditValues = { name: string; effective_from: string };
@@ -14,7 +14,7 @@ export default function MountTable({
   onChanged,
 }: {
   mounts: PushbroomMount[];
-  builtin: { along_offset_m: number; boresight_px: number } | null;
+  builtin: { along_offset_m: number; boresight_px: number; sample_sign?: number } | null;
   loading: boolean;
   onChanged: () => void;
 }) {
@@ -74,7 +74,9 @@ export default function MountTable({
     <div className="pb-mounts-panel">
       <Typography.Paragraph type="secondary" style={{ marginTop: 0, marginBottom: 12 }}>
         配置保存在数据库。没有匹配到任何配置时，使用内置值
-        {builtin ? `（沿航向 ${meters(builtin.along_offset_m)}，狭缝中心 ${pixels(builtin.boresight_px)}）` : ""}
+        {builtin
+          ? `（沿航向 ${meters(builtin.along_offset_m)}，狭缝中心 ${pixels(builtin.boresight_px)}，像元${sampleSign(builtin.sample_sign ?? -1)}）`
+          : ""}
         。新建请打开「新建配置」页签。
       </Typography.Paragraph>
       <Flex className="pb-mounts-toolbar" gap={8} wrap align="center">
@@ -117,7 +119,7 @@ export default function MountTable({
           {
             title: "安装参数",
             render: (_: unknown, m: PushbroomMount) =>
-              `${meters(m.along_offset_m, m.along_se_m)} · ${pixels(m.boresight_px, m.boresight_se_px)}`,
+              `${meters(m.along_offset_m, m.along_se_m)} · ${pixels(m.boresight_px, m.boresight_se_px)} · ${sampleSign(m.sample_sign)}`,
           },
           {
             title: "标定来源架次",

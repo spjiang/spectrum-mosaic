@@ -20,6 +20,17 @@ from pb_mosaic.geom.sensor import Sensor
 # 建议值与当前设定相差超过这么多（米），且超过 2 倍标准误差时提示
 WARN_M = 0.5
 MIN_STRIPS = 3
+# 反方向的相关性至少这么高，并且比当前方向高出这么多，才改像元方向
+SIGN_NCC_MIN = 0.2
+SIGN_NCC_MARGIN = 0.15
+
+
+def better_sample_sign(current_ncc: float, flipped_ncc: float) -> bool:
+    """当前像元方向对不上、反方向明显能对上时才换。已经能配准的保持原方向。"""
+    from pb_mosaic.process_params import proc
+
+    limits = proc()
+    return flipped_ncc >= limits.sign_ncc_min and flipped_ncc >= current_ncc + limits.sign_ncc_margin
 
 
 @dataclass
@@ -88,8 +99,14 @@ def check_calibration(
     out.shear_forward_deg = float(np.mean(shear[fwd]))
     if (~fwd).any():
         out.shear_backward_deg = float(np.mean(shear[~fwd]))
-    if len(use) < MIN_STRIPS or fwd.all():
-        out.note = f"需要至少 {MIN_STRIPS} 条参与配准的往返航带，当前 {len(use)} 条" + ("且只有一个方向" if fwd.all() else "")
+    from pb_mosaic.process_params import proc
+
+    limits = proc()
+    if len(use) < limits.cal_min_strips or fwd.all():
+        out.note = (
+            f"需要至少 {limits.cal_min_strips} 条参与配准的往返航带，当前 {len(use)} 条"
+            + ("且只有一个方向" if fwd.all() else "")
+        )
         return out
     t = np.array([offsets.get(g.strip.index, (0.0, 0.0)) for g in use], dtype=np.float64)
     rgt = np.column_stack([h[:, 1], -h[:, 0]])
@@ -118,9 +135,9 @@ def check_calibration(
         f"航带间 GPS 误差约 {sigma:.2f} m"
     )
     far = []
-    if abs(da) > max(WARN_M, 2 * se_a):
+    if abs(da) > max(limits.cal_warn_m, 2 * se_a):
         far.append(f"沿航向偏移差 {-da:+.2f} m")
-    if abs(dr) > max(WARN_M, 2 * se_r):
+    if abs(dr) > max(limits.cal_warn_m, 2 * se_r):
         far.append(f"狭缝中心差 {sensor.sign * dr / g:+.0f} 像元（{abs(dr):.2f} m）")
     if far:
         out.warning = (
@@ -132,6 +149,8 @@ def check_calibration(
 
 def combine(checks: list[CalibrationCheck], names: list[str] | None = None) -> dict:
     """多个架次按标准误差加权平均。架次之间明显不一致（中途重新安装过）时不给合并值。"""
+    from pb_mosaic.process_params import proc
+
     names = names or [f"#{k}" for k in range(len(checks))]
     pick = [(n, c) for n, c in zip(names, checks) if c.usable and c.along_se_m and c.boresight_se_px]
     if not pick:
@@ -162,7 +181,7 @@ def combine(checks: list[CalibrationCheck], names: list[str] | None = None) -> d
         off = [
             n
             for (n, _), v, s, g in zip(pick, vals, ses, to_m)
-            if abs(v - centre) > 3 * s and abs(v - centre) * g > WARN_M  # type: ignore[operator]
+            if abs(v - centre) > 3 * s and abs(v - centre) * g > proc().cal_warn_m  # type: ignore[operator]
         ]
         if off:
             listing = "，".join(f"{n} {v:+.2f}" if unit == "m" else f"{n} {v:+.0f}" for (n, _), v in zip(pick, vals))

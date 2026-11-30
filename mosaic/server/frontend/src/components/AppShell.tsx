@@ -25,6 +25,9 @@ import {
   EditOutlined,
   ScanOutlined,
   AimOutlined,
+  SlidersOutlined,
+  NodeIndexOutlined,
+  ReadOutlined,
 } from "@ant-design/icons";
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../auth";
@@ -50,7 +53,11 @@ import AuditPage from "../pages/Audit";
 import IncrementalPage from "../pages/Incremental";
 import AreasPage from "../pages/Areas";
 import PushbroomWorkbenchPage from "../pages/pushbroom/workbench/PushbroomWorkbench";
+import PushbroomGuidePage from "../pages/pushbroom/PushbroomGuide";
 import PushbroomMountsPage from "../pages/pushbroom/mounts/PushbroomMounts";
+import PushbroomParamsPage from "../pages/pushbroom/ProcessParams";
+import PushbroomSchemesPage from "../pages/pushbroom/SchemesList";
+import PushbroomSchemeEditPage from "../pages/pushbroom/SchemeEdit";
 import { PRODUCT, PRODUCT_TITLE } from "../product";
 import {
   canConfigure,
@@ -69,13 +76,16 @@ const { Sider, Header, Content } = Layout;
 
 const TITLE: Record<string, string> = {
   home: "首页",
-  execute: "新建处理",
-  incremental: "测区管理",
-  pushbroom_workbench: "推扫拼图",
-  pushbroom_mounts: "安装配置",
-  profiles: "处理方案",
-  jobs: "处理记录",
-  seam: "拼接线处理",
+  execute: "提交任务",
+  incremental: "增量测区",
+  pushbroom_workbench: "架次任务",
+  pushbroom_guide: "推扫拼图手册",
+  pushbroom_mounts: "安装标定",
+  pushbroom_params: "全局参数",
+  pushbroom_schemes: "任务方案",
+  profiles: "参数方案",
+  jobs: "任务记录",
+  seam: "拼接线",
   worker: "计算节点",
   health: "系统监控",
   settings: "系统配置",
@@ -83,7 +93,7 @@ const TITLE: Record<string, string> = {
   users: "用户管理",
   roles: "角色管理",
   permissions: "权限管理",
-  cli: "使用文档",
+  cli: "框幅拼图手册",
   audit: "操作审计",
 };
 
@@ -91,7 +101,10 @@ const MENU_ICON: Record<MenuKey, ReactNode> = {
   execute: <PlayCircleOutlined />,
   incremental: <CloudUploadOutlined />,
   pushbroom_workbench: <ScanOutlined />,
+  pushbroom_guide: <NodeIndexOutlined />,
   pushbroom_mounts: <AimOutlined />,
+  pushbroom_params: <SlidersOutlined />,
+  pushbroom_schemes: <ProfileOutlined />,
   profiles: <ProfileOutlined />,
   jobs: <UnorderedListOutlined />,
   seam: <EditOutlined />,
@@ -109,6 +122,7 @@ const MENU_ICON: Record<MenuKey, ReactNode> = {
 const GROUP_ICON: Record<MenuGroup, ReactNode> = {
   框幅拼图: <AppstoreOutlined />,
   推扫拼图: <ScanOutlined />,
+  文档中心: <ReadOutlined />,
   辅助工具: <ToolOutlined />,
   系统管理: <SettingOutlined />,
   组织管理: <TeamOutlined />,
@@ -179,13 +193,29 @@ function AppShellBody({
 
   const onHome = loc.pathname === "/";
   const top = onHome ? "home" : loc.pathname.split("/")[1] || "home";
-  // 推扫：/pushbroom 是工作台，/pushbroom/mounts 是安装配置
-  const key = top === "pushbroom" ? (loc.pathname.split("/")[2] === "mounts" ? "pushbroom_mounts" : "pushbroom_workbench") : top;
+  // 推扫：/pushbroom 是工作台，/pushbroom/guide 是过程说明，/pushbroom/mounts 是安装配置
+  const pushbroomPage = loc.pathname.split("/")[2];
+  const key =
+    top === "pushbroom"
+      ? pushbroomPage === "mounts"
+        ? "pushbroom_mounts"
+        : pushbroomPage === "params"
+          ? "pushbroom_params"
+          : pushbroomPage === "schemes"
+            ? "pushbroom_schemes"
+        : pushbroomPage === "guide"
+          ? "pushbroom_guide"
+          : "pushbroom_workbench"
+      : top;
   const pageTitle =
-    key === "profiles" && loc.pathname.includes("/edit")
-      ? "编辑处理方案"
+    key === "pushbroom_schemes" && loc.pathname.endsWith("/new")
+      ? "新建任务方案"
+      : key === "pushbroom_schemes" && loc.pathname !== "/pushbroom/schemes"
+        ? "编辑任务方案"
+    : key === "profiles" && loc.pathname.includes("/edit")
+      ? "编辑参数方案"
       : key === "profiles" && loc.pathname.includes("/new")
-        ? "新建处理方案"
+        ? "新建参数方案"
         : key === "incremental" && loc.pathname !== "/incremental"
           ? "测区收片"
           : key === "jobs" && loc.pathname.includes("/accuracy")
@@ -349,6 +379,14 @@ function AppShellBody({
                 </FeatureGuard>
               }
             />
+            <Route
+              path="/pushbroom/guide"
+              element={
+                <FeatureGuard allow={canMenu("pushbroom_guide")}>
+                  <PushbroomGuidePage />
+                </FeatureGuard>
+              }
+            />
             <Route path="/pushbroom/new" element={<Navigate to="/pushbroom" replace />} />
             <Route path="/pushbroom/jobs" element={<LegacyPushbroomJobs />} />
             <Route
@@ -360,6 +398,38 @@ function AppShellBody({
               }
             />
             <Route path="/pushbroom/calibration" element={<Navigate to="/pushbroom/mounts" replace />} />
+            <Route
+              path="/pushbroom/params"
+              element={
+                <FeatureGuard allow={canMenu("pushbroom_params")}>
+                  <PushbroomParamsPage />
+                </FeatureGuard>
+              }
+            />
+            <Route
+              path="/pushbroom/schemes"
+              element={
+                <FeatureGuard allow={canMenu("pushbroom_schemes")}>
+                  <PushbroomSchemesPage />
+                </FeatureGuard>
+              }
+            />
+            <Route
+              path="/pushbroom/schemes/new"
+              element={
+                <FeatureGuard allow={canMenu("pushbroom_schemes") && conf}>
+                  <PushbroomSchemeEditPage />
+                </FeatureGuard>
+              }
+            />
+            <Route
+              path="/pushbroom/schemes/:id"
+              element={
+                <FeatureGuard allow={canMenu("pushbroom_schemes")}>
+                  <PushbroomSchemeEditPage />
+                </FeatureGuard>
+              }
+            />
             <Route path="/profiles" element={<ProfilesListPage />} />
             <Route
               path="/profiles/new"

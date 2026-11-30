@@ -11,12 +11,13 @@ from pb_mosaic.geom.sensor import (
     DEFAULT_ALONG_OFFSET_M,
     DEFAULT_BORESIGHT_PX,
     DEFAULT_SAMPLE_SIGN,
+    Sensor,
     SensorError,
     cross_gsd_from_header,
     sensor_from,
     sensor_sources,
 )
-from pb_mosaic.geom.strips import split_strips
+from pb_mosaic.geom.strips import Strip, split_strips
 from pb_mosaic.geom.trajectory import build_trajectory, utm_epsg
 from pb_mosaic.ingest.envi import parse_header
 from pb_mosaic.ingest.flight import check_flight
@@ -212,6 +213,64 @@ def test_shear_roundtrip_and_ground(synth_flight) -> None:
 def test_sensor_errors(hdr: str, params: dict, message: str) -> None:
     with pytest.raises(SensorError, match=message):
         sensor_from(parse_header(hdr), params)
+
+
+def _north(index: int, east: float, length: float = 200.0) -> StripGeometry:
+    from pb_mosaic.geom.footprint import StripGeometry
+
+    n = 8
+    sensor = Sensor(samples=480, gsd_cross_m=0.1, center_px=239.5, sign=-1, along_offset_m=0.0)
+    return StripGeometry(
+        strip=Strip(index, 0, n, 0.0, length, 7.0, 30.0),
+        sensor=sensor,
+        px=np.full(n, east),
+        py=np.linspace(0.0, length, n),
+        hx=np.zeros(n),
+        hy=np.ones(n),
+        step=np.full(n, length / (n - 1)),
+    )
+
+
+def _east(index: int, north: float, x0: float, x1: float) -> StripGeometry:
+    from pb_mosaic.geom.footprint import StripGeometry
+
+    n = 8
+    sensor = Sensor(samples=480, gsd_cross_m=0.1, center_px=239.5, sign=-1, along_offset_m=0.0)
+    return StripGeometry(
+        strip=Strip(index, 0, n, 90.0, x1 - x0, 7.0, 30.0),
+        sensor=sensor,
+        px=np.linspace(x0, x1, n),
+        py=np.full(n, north),
+        hx=np.ones(n),
+        hy=np.zeros(n),
+        step=np.full(n, (x1 - x0) / (n - 1)),
+    )
+
+
+def test_pairs_follow_footprints_not_one_flight_axis() -> None:
+    from pb_mosaic.geom.footprint import overlapping_pairs, seam_pairs
+    from pb_mosaic.mosaic.align import AlignResult, PairShift, no_reliable_overlap
+
+    # 航带宽 48 米。平行间距 9 米的两条重叠；80 米外的一条外包框可能碰上，足迹碰不上
+    far = [_north(0, 0.0), _north(1, 9.0), _north(2, 80.0)]
+    assert overlapping_pairs(far, 500.0) == [(0, 1)]
+    assert seam_pairs(far, 500.0) == [(0, 1)]
+
+    # 旁向重叠很大时，隔一条也有真实重叠，但接缝被中间那条挡住
+    wide = [_north(0, 0.0), _north(1, 9.0), _north(2, 18.0)]
+    assert overlapping_pairs(wide, 500.0) == [(0, 1), (0, 2), (1, 2)]
+    assert seam_pairs(wide, 500.0) == [(0, 1), (1, 2)]
+
+    # 十字航线不在同一条主航向上，只要足迹压到，就和每条被它穿过的航带配
+    cross = [_north(0, 0.0), _north(1, 40.0), _east(2, 100.0, -20.0, 80.0), _north(3, 200.0)]
+    assert overlapping_pairs(cross, 500.0) == [(0, 1), (0, 2), (1, 2)]
+    assert seam_pairs(cross, 500.0) == [(0, 1), (0, 2), (1, 2)]
+
+    assert no_reliable_overlap(AlignResult(), 2, True)
+    assert not no_reliable_overlap(AlignResult(), 1, True)
+    assert not no_reliable_overlap(AlignResult(), 2, False)
+    used = AlignResult(pairs=[PairShift(0, 1, 1000.0, [], used=True)])
+    assert not no_reliable_overlap(used, 2, True)
 
 
 def test_grid_alignment() -> None:

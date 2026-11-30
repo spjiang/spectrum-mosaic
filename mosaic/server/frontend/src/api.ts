@@ -119,6 +119,37 @@ async function openAuthedFile(path: string, fallbackName: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
+export type PushbroomProcessField = {
+  key: string;
+  label: string;
+  unit: string;
+  help: string;
+  default: number;
+  min: number;
+  max: number;
+  step: number;
+  integer: boolean;
+  value: number;
+};
+
+export type PushbroomProcessCatalog = {
+  groups: { id: string; title: string; fields: PushbroomProcessField[] }[];
+  values: Record<string, number>;
+};
+
+export type PushbroomScheme = {
+  id: string;
+  name: string;
+  description: string;
+  created_by: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+};
+
+export type PushbroomSchemeDetail = PushbroomScheme & {
+  values: Record<string, number>;
+};
+
 export type PushbroomStatus = {
   enabled: boolean;
   worker_online: boolean | null;
@@ -156,6 +187,8 @@ export type PushbroomMountRef = {
   source: PushbroomMountSource;
   along_offset_m: number;
   boresight_px: number;
+  /** +1 像元向航迹右侧，-1 向左侧 */
+  sample_sign: number;
 };
 
 export type PushbroomJobBrief = {
@@ -184,6 +217,7 @@ export type PushbroomMount = {
   along_se_m: number;
   boresight_px: number;
   boresight_se_px: number;
+  sample_sign: number;
   flights: string[];
   created_by: string | null;
   created_at: string | null;
@@ -196,7 +230,10 @@ export type PushbroomParams = {
   bands?: number[];
   along_offset_m?: number;
   boresight_px?: number;
+  sample_sign?: number;
   mount_profile?: { id?: string; name?: string; source: PushbroomMountSource };
+  /** 提交时选中的推扫处理方案。没有这项表示用的是全局参数配置 */
+  process_scheme?: { id: string; name: string };
 };
 
 export type PushbroomCalibrationFlight = {
@@ -221,6 +258,7 @@ export type PushbroomCalibrationRun = {
     along_se_m?: number;
     boresight_px?: number;
     boresight_se_px?: number;
+    sample_sign?: number;
   };
   run_token?: string;
 };
@@ -870,12 +908,28 @@ export const api = {
   incrementalDelete: (id: string) => request<void>(`/api/incremental/projects/${id}`, { method: "DELETE" }),
   incrementalScan: (id: string) => request<IncrementalDetail>(`/api/incremental/projects/${id}/scan`, { method: "POST" }),
   incrementalRun: (id: string) => request<IncrementalDetail>(`/api/incremental/projects/${id}/run`, { method: "POST" }),
+  pushbroomProcess: () => request<PushbroomProcessCatalog>("/api/pushbroom/process"),
+  pushbroomSaveProcess: (values: Record<string, number>) =>
+    request<PushbroomProcessCatalog>("/api/pushbroom/process", { method: "PUT", body: JSON.stringify({ values }) }),
+  pushbroomSchemes: () => request<PushbroomScheme[]>("/api/pushbroom/schemes"),
+  pushbroomScheme: (id: string) => request<PushbroomSchemeDetail>(`/api/pushbroom/schemes/${id}`),
+  pushbroomCreateScheme: (body: { name: string; description: string; values: Record<string, number> }) =>
+    request<PushbroomSchemeDetail>("/api/pushbroom/schemes", { method: "POST", body: JSON.stringify(body) }),
+  pushbroomSaveScheme: (id: string, body: { name: string; description: string; values: Record<string, number> }) =>
+    request<PushbroomSchemeDetail>(`/api/pushbroom/schemes/${id}`, { method: "PUT", body: JSON.stringify(body) }),
+  pushbroomDeleteScheme: (id: string) =>
+    request<{ ok: boolean }>(`/api/pushbroom/schemes/${id}`, { method: "DELETE" }),
   pushbroomStatus: () => request<PushbroomStatus>("/api/pushbroom/status"),
   pushbroomFlights: () =>
     request<{ input_root: string; output_root: string; items: PushbroomFlightItem[] }>("/api/pushbroom/flights"),
+  pushbroomHideFlight: (inputDir: string) =>
+    request<{ ok: boolean; input_dir: string }>(
+      `/api/pushbroom/flights?input_dir=${encodeURIComponent(inputDir)}`,
+      { method: "DELETE" },
+    ),
   pushbroomCheck: (inputDir: string) =>
     request<PushbroomFlightItem>("/api/pushbroom/check", { method: "POST", body: JSON.stringify({ input_dir: inputDir }) }),
-  pushbroomCreate: (body: { input_dir: string; title?: string; params?: PushbroomParams }) =>
+  pushbroomCreate: (body: { input_dir: string; title?: string; params?: PushbroomParams; scheme_id?: string }) =>
     request<PushbroomJob>("/api/pushbroom/jobs", { method: "POST", body: JSON.stringify(body) }),
   pushbroomJobs: (opts: { page?: number; pageSize?: number; status?: string; inputDir?: string } = {}) => {
     const q = new URLSearchParams({ page: String(opts.page ?? 1), page_size: String(opts.pageSize ?? 20) });

@@ -20,7 +20,7 @@ export default function PushbroomMountsPage() {
   });
   const [status, setStatus] = useState<PushbroomStatus | null>(null);
   const [mounts, setMounts] = useState<PushbroomMount[]>([]);
-  const [builtin, setBuiltin] = useState<{ along_offset_m: number; boresight_px: number } | null>(null);
+  const [builtin, setBuiltin] = useState<{ along_offset_m: number; boresight_px: number; sample_sign?: number } | null>(null);
   const [flights, setFlights] = useState<PushbroomFlightItem[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -90,7 +90,7 @@ export default function PushbroomMountsPage() {
     <Flex vertical gap={12} className="pb-mounts-page">
       <Flex vertical gap={4}>
         <Typography.Title level={4} style={{ margin: 0 }}>
-          安装配置
+          安装标定
         </Typography.Title>
         <Typography.Text type="secondary">
           相机相对定位点的安装参数。日常在「配置列表」查看；拆装相机后在「新建配置」标定并保存；个别架次在「架次对应」或工作台里「改选」。

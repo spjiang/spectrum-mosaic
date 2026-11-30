@@ -67,7 +67,10 @@ def fit_line_clock(gps: GpsTable) -> LineClock:
     def records(note: str) -> LineClock:
         return LineClock("records", fallback_rate, lines, t, note=note)
 
-    if lines.size < MIN_RECORDS:
+    from pb_mosaic.process_params import proc
+
+    limits = proc()
+    if lines.size < limits.clock_min_records:
         return records(f"定位只有 {lines.size} 条，按逐条记录插值")
     t_ref = float(t[0])
     rate = float(np.polyfit(t - t_ref, lines, 1)[0])
@@ -75,10 +78,10 @@ def fit_line_clock(gps: GpsTable) -> LineClock:
         return records("行号与时间拟合失败，按逐条记录插值")
     # age = 行号换算的时间 − 定位时间：记录器拿到定位时，这个定位已经过去多久
     age = lines / rate - (t - t_ref)
-    lag = float(np.quantile(age, ENVELOPE_QUANTILE))
+    lag = float(np.quantile(age, limits.clock_envelope_quantile))
     # 开机头一两条常有更大的滞后，按分位数看整体锯齿幅度
-    span = float(np.quantile(age, 1.0 - ENVELOPE_QUANTILE)) - lag
-    if span > MAX_AGE_SPAN_S:
+    span = float(np.quantile(age, 1.0 - limits.clock_envelope_quantile)) - lag
+    if span > limits.clock_max_age_span_s:
         return records(
             f"行号与定位时间偏离线性 {span:.2f} 秒（可能丢帧或中途暂停），按逐条记录插值，几何精度会下降"
         )

@@ -84,6 +84,14 @@ def usable_combined(result: dict[str, Any] | None) -> tuple[dict[str, float], li
         raise HTTPException(400, "狭缝中心偏置超出范围")
     if values["along_se_m"] < 0 or values["boresight_se_px"] < 0:
         raise HTTPException(400, "不确定度无效")
+    # 旧记录没有像元方向，按 FS-60C 的向左
+    try:
+        sign = int(combined.get("sample_sign", -1))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "像元方向无效") from exc
+    if sign not in (1, -1):
+        raise HTTPException(400, "像元方向无效")
+    values["sample_sign"] = sign
     return values, usable_names(result)  # type: ignore[arg-type]
 
 
@@ -114,10 +122,22 @@ def _online(settings: Settings) -> bool:
     return bool(consumers)
 
 
+def _process_snapshot() -> dict[str, Any]:
+    from app.db import SessionLocal
+    from app.services.pushbroom_process import snapshot
+
+    db = SessionLocal()
+    try:
+        return snapshot(db)
+    finally:
+        db.close()
+
+
 def _rpc(settings: Settings, input_dirs: list[str]) -> dict[str, Any]:
     import pika
 
-    timeout = min(600, len(input_dirs) * 120) + 15
+    # 计算端单架次最多 10 分钟（calibrate_rpc.calibrate_timeout）。多留 30 秒等回包。
+    timeout = min(2400, len(input_dirs) * 600) + 30
     conn = pika.BlockingConnection(pika.URLParameters(settings.rabbitmq_url))
     box: dict[str, bytes] = {}
     try:
@@ -128,7 +148,10 @@ def _rpc(settings: Settings, input_dirs: list[str]) -> dict[str, Any]:
         ch.basic_publish(
             exchange="",
             routing_key=QUEUE_CALIBRATE,
-            body=json.dumps({"schema_version": 1, "input_dirs": input_dirs}, ensure_ascii=False).encode(),
+            body=json.dumps(
+                {"schema_version": 1, "input_dirs": input_dirs, "process": _process_snapshot()},
+                ensure_ascii=False,
+            ).encode(),
             properties=pika.BasicProperties(reply_to=reply.method.queue, correlation_id=corr, content_type="application/json"),
         )
 

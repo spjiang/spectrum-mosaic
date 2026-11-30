@@ -13,6 +13,7 @@ import {
   formatDuration,
   jobElapsedSeconds,
   jobMountText,
+  jobSchemeName,
 } from "../labels";
 
 export default function JobTabs({ job, defaultActiveKey = "files" }: { job: PushbroomJob; defaultActiveKey?: string }) {
@@ -109,6 +110,9 @@ export default function JobTabs({ job, defaultActiveKey = "files" }: { job: Push
               </Descriptions.Item>
               <Descriptions.Item label="安装配置" span={2}>
                 {jobMountText(job.params)}
+              </Descriptions.Item>
+              <Descriptions.Item label="任务方案" span={2}>
+                {jobSchemeName(job.params)}
               </Descriptions.Item>
               <Descriptions.Item label="分辨率">
                 {job.params.gsd_m ? `${(job.params.gsd_m * 100).toFixed(1)} cm` : "自动"}

@@ -14,7 +14,7 @@ from app.param_catalog import PARAM_LABELS
 from app.services import pushbroom_calibration, pushbroom_mounts
 from app.services.mq import check_rabbitmq, check_worker
 from app.services.paths import ensure_worker_tree, trial_dirs
-from app.services.rbac import seed_new_menus
+from app.services.rbac import seed_new_menus, seed_pushbroom_schemes_menu
 
 log = logging.getLogger(__name__)
 
@@ -407,7 +407,14 @@ def bootstrap(db: Session, settings: Settings) -> None:
     _ensure_sql_named(db, "029_pushbroom_calibration.sql")
     _ensure_sql_named(db, "030_camera_source.sql")
     _ensure_pushbroom_mounts(db, settings)
+    _ensure_sql_named(db, "032_pushbroom_flight_hide.sql")
+    _ensure_sql_named(db, "033_pushbroom_sample_sign.sql")
+    _ensure_sql_named(db, "034_pushbroom_process_schemes.sql")
+    from app.services.pushbroom_schemes import ensure_builtin_schemes
+
+    ensure_builtin_schemes(db)
     seed_new_menus(db)
+    seed_pushbroom_schemes_menu(db)
     _ensure_user_expires_at(db)
     _migrate_legacy_source_paths(db)
     _ensure_init_data(db)

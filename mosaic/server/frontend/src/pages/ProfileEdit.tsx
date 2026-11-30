@@ -281,12 +281,12 @@ export default function ProfileEditPage() {
   return (
     <Space direction="vertical" style={{ width: "100%" }} size="middle">
       <Button type="link" icon={<ArrowLeftOutlined />} onClick={() => nav("/profiles")} style={{ paddingLeft: 0 }}>
-        返回处理方案
+        返回参数方案
       </Button>
 
       <Card
         className="mosaic-panel"
-        title={isNew ? "新建处理方案" : allowEdit ? `编辑方案 #${id}` : `查看方案 #${id}`}
+        title={isNew ? "新建参数方案" : allowEdit ? `编辑方案 #${id}` : `查看方案 #${id}`}
         extra={
           <Space>
             <Button

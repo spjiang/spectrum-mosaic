@@ -10,7 +10,10 @@ MENU_KEYS = (
     "execute",
     "incremental",
     "pushbroom_workbench",
+    "pushbroom_guide",
     "pushbroom_mounts",
+    "pushbroom_params",
+    "pushbroom_schemes",
     "profiles",
     "jobs",
     "seam",
@@ -36,11 +39,13 @@ PUBLIC_MENUS = ("cli", "seam")
 
 DEFAULT_MENUS: dict[str, list[str]] = {
     "admin": list(MENU_KEYS),
-    "configurator": ["profiles", "jobs", "seam", "settings", "inspect", "cli"],
+    "configurator": ["profiles", "jobs", "seam", "settings", "inspect", "cli", "pushbroom_params", "pushbroom_schemes"],
     "executor": [
         "execute",
         "incremental",
         "pushbroom_workbench",
+        "pushbroom_guide",
+        "pushbroom_schemes",
         "profiles",
         "jobs",
         "seam",
@@ -75,7 +80,7 @@ def _ensure_public(keys: list[str]) -> list[str]:
 SEEDED_KEY = "rbac_menus_seeded"
 # 后加的菜单：已保存过菜单的角色只要能新建处理，升级时补一次。
 # 之后管理员在角色页去掉也不会再被补回。
-GRANT_WITH_EXECUTE = ("pushbroom_workbench",)
+GRANT_WITH_EXECUTE = ("pushbroom_workbench", "pushbroom_guide")
 
 
 def seed_new_menus(db: Session) -> list[str]:
@@ -102,6 +107,31 @@ def seed_new_menus(db: Session) -> list[str]:
         marker.value = value
     db.commit()
     return pending
+
+
+SCHEME_SEEDED_KEY = "rbac_pushbroom_schemes_seeded"
+
+
+def seed_pushbroom_schemes_menu(db: Session) -> bool:
+    """已保存过菜单的角色补一次推扫处理方案。管理员之后关掉不会再补。"""
+    if db.get(SystemSetting, SCHEME_SEEDED_KEY) is not None:
+        return False
+    row = db.get(SystemSetting, RBAC_KEY)
+    if row is not None and isinstance(row.value, dict):
+        updated = dict(row.value)
+        changed = False
+        for role, saved in updated.items():
+            if not isinstance(saved, list):
+                continue
+            grant = role == "configurator" or (role == "executor" and "pushbroom_workbench" in saved)
+            if grant and "pushbroom_schemes" not in saved:
+                updated[role] = list(saved) + ["pushbroom_schemes"]
+                changed = True
+        if changed:
+            row.value = updated
+    db.add(SystemSetting(key=SCHEME_SEEDED_KEY, value={"done": True}))
+    db.commit()
+    return True
 
 
 def default_mapping() -> dict[str, list[str]]:

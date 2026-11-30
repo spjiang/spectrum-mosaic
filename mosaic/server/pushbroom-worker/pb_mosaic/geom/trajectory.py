@@ -84,6 +84,12 @@ class Trajectory:
         return Transformer.from_crs(CRS.from_epsg(self.epsg), CRS.from_epsg(4326), always_xy=True)
 
 
+def _velocity_window() -> int:
+    from pb_mosaic.process_params import proc
+
+    return int(proc().velocity_half_window)
+
+
 def build_trajectory(gps: GpsTable, *, epsg: int | None = None, clock: LineClock | None = None) -> Trajectory:
     code = epsg or utm_epsg(float(np.median(gps.lon)), float(np.median(gps.lat)))
     tf = Transformer.from_crs(CRS.from_epsg(4326), CRS.from_epsg(code), always_xy=True)
@@ -97,6 +103,6 @@ def build_trajectory(gps: GpsTable, *, epsg: int | None = None, clock: LineClock
         rec_x=x,
         rec_y=y,
         rec_z=gps.alt,
-        rec_vx=_local_velocity(gps.time_s, x, VELOCITY_HALF_WINDOW),
-        rec_vy=_local_velocity(gps.time_s, y, VELOCITY_HALF_WINDOW),
+        rec_vx=_local_velocity(gps.time_s, x, _velocity_window()),
+        rec_vy=_local_velocity(gps.time_s, y, _velocity_window()),
     )

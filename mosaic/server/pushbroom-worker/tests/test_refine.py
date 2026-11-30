@@ -102,6 +102,14 @@ def _check(along: float, bore: float, se_a: float = 0.1, se_b: float = 3.0) -> C
     )
 
 
+def test_better_sample_sign_only_flips_when_the_other_side_matches() -> None:
+    from pb_mosaic.geom.calibration import better_sample_sign
+
+    assert better_sample_sign(0.03, 0.37)
+    assert not better_sample_sign(0.40, 0.12)
+    assert not better_sample_sign(0.18, 0.22)
+
+
 def test_combine_weights_and_rejects_inconsistent() -> None:
     ok = combine([_check(1.65, -19.0), _check(1.75, -20.0)], ["a", "b"])
     assert ok["usable"] and ok["along_offset_m"] == pytest.approx(1.7) and ok["boresight_px"] == pytest.approx(-19.5)

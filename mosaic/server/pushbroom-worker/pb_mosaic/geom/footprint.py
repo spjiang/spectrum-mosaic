@@ -88,7 +88,9 @@ class StripGeometry:
 
     def outline(self) -> np.ndarray:
         """足迹多边形，逆时针或顺时针都可，首尾闭合。(N, 2)"""
-        idx = np.unique(np.append(np.arange(0, self.n, OUTLINE_STEP), self.n - 1)).astype(np.float64)
+        from pb_mosaic.process_params import proc
+
+        idx = np.unique(np.append(np.arange(0, self.n, int(proc().outline_step)), self.n - 1)).astype(np.float64)
         lo = np.full_like(idx, -0.5)
         hi = np.full_like(idx, self.sensor.samples - 0.5)
         lx, ly = self.ground(idx, lo)
@@ -115,7 +117,9 @@ class StripGeometry:
         i = np.interp(uq, u, idx, left=-1.0, right=self.n)
         du = np.gradient(u) if self.n > 1 else np.ones(1)
         du[du <= 1e-6] = 1e-6
-        for _ in range(NEWTON_ITERATIONS):
+        from pb_mosaic.process_params import proc
+
+        for _ in range(int(proc().newton_iterations)):
             ic = np.clip(i, 0.0, self.n - 1.0)
             cx, cy, hx, hy = self._at(ic)
             err = (qx - cx) * hx + (qy - cy) * hy
@@ -140,6 +144,118 @@ class StripGeometry:
             u = u + np.arange(self.n) * 1e-9
             self._table = (ox, oy, dx, dy, u)
         return self._table
+
+
+def _aabb(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> tuple[float, float, float, float] | None:
+    x0, y0 = max(a[0], b[0]), max(a[1], b[1])
+    x1, y1 = min(a[2], b[2]), min(a[3], b[3])
+    return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
+
+
+def _ring_contains(ring: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """射线法。ring 首尾闭合。"""
+    x0, y0 = ring[:-1, 0], ring[:-1, 1]
+    x1, y1 = ring[1:, 0], ring[1:, 1]
+    y_lo = np.minimum(y0, y1)
+    y_hi = np.maximum(y0, y1)
+    dy = y1 - y0
+    dy = np.where(dy == 0.0, 1.0, dy)
+    inside = np.zeros(x.shape[0], dtype=bool)
+    # 按边累加，避免点数和边数同时铺开
+    for k in range(x0.size):
+        cross = (y >= y_lo[k]) & (y < y_hi[k])
+        if not np.any(cross):
+            continue
+        xint = x0[k] + (y[cross] - y0[k]) * (x1[k] - x0[k]) / dy[k]
+        hit = np.zeros(x.shape[0], dtype=bool)
+        hit[cross] = x[cross] < xint
+        inside ^= hit
+    return inside
+
+
+def _sample_box(box: tuple[float, float, float, float], swath_m: float) -> tuple[np.ndarray, np.ndarray, float]:
+    """在外包框里取样。步长随航带宽度，点数有上限。"""
+    w, h = box[2] - box[0], box[3] - box[1]
+    step = max(swath_m / 16.0, 0.25)
+    n = max(w, step) / step * max(h, step) / step
+    if n > 6000:
+        step *= float(np.sqrt(n / 6000.0))
+    xs = np.arange(box[0] + step * 0.5, box[2], step)
+    ys = np.arange(box[1] + step * 0.5, box[3], step)
+    if xs.size == 0 or ys.size == 0:
+        return np.empty(0), np.empty(0), step
+    xx, yy = np.meshgrid(xs, ys, indexing="xy")
+    return xx.ravel(), yy.ravel(), step
+
+
+def overlap_area_m2(a: StripGeometry, b: StripGeometry) -> float:
+    """两条航带足迹的重叠面积（平方米）。斜航向时外包框会互相盖住，这里看足迹本身。"""
+    box = _aabb(a.bounds(), b.bounds())
+    if box is None:
+        return 0.0
+    swath = max(a.sensor.samples * a.sensor.gsd_cross_m, b.sensor.samples * b.sensor.gsd_cross_m)
+    x, y, step = _sample_box(box, swath)
+    if x.size == 0:
+        return 0.0
+    both = _ring_contains(a.outline(), x, y) & _ring_contains(b.outline(), x, y)
+    return float(both.sum()) * step * step
+
+
+def overlapping_pairs(geoms: list[StripGeometry], min_area_m2: float) -> list[tuple[int, int]]:
+    """足迹重叠达到门槛的航带对。不假设航线互相平行，也不假设按旁向顺序排列。"""
+    bounds = [g.bounds() for g in geoms]
+    out: list[tuple[int, int]] = []
+    for i in range(len(geoms)):
+        for j in range(i + 1, len(geoms)):
+            box = _aabb(bounds[i], bounds[j])
+            if box is None or (box[2] - box[0]) * (box[3] - box[1]) < min_area_m2:
+                continue
+            if overlap_area_m2(geoms[i], geoms[j]) >= min_area_m2:
+                out.append((i, j))
+    return out
+
+
+def seam_pairs(geoms: list[StripGeometry], min_area_m2: float) -> list[tuple[int, int]]:
+    """重叠区里，离这两条中线都比离其它航带更近的面积达到门槛。
+
+    中间隔着另一条时，重叠里量到的平移混着剪切，不能拿来改正沿航向。
+    """
+    if len(geoms) < 2:
+        return []
+    out: list[tuple[int, int]] = []
+    bounds = [g.bounds() for g in geoms]
+    for i in range(len(geoms)):
+        for j in range(i + 1, len(geoms)):
+            box = _aabb(bounds[i], bounds[j])
+            if box is None or (box[2] - box[0]) * (box[3] - box[1]) < min_area_m2:
+                continue
+            swath = max(
+                geoms[i].sensor.samples * geoms[i].sensor.gsd_cross_m,
+                geoms[j].sensor.samples * geoms[j].sensor.gsd_cross_m,
+            )
+            x, y, step = _sample_box(box, swath)
+            if x.size == 0:
+                continue
+            inside = _ring_contains(geoms[i].outline(), x, y) & _ring_contains(geoms[j].outline(), x, y)
+            if not np.any(inside):
+                continue
+            di = _center_distance(geoms[i], x, y)
+            dj = _center_distance(geoms[j], x, y)
+            nearest = np.full(x.shape, np.inf)
+            for k, geom in enumerate(geoms):
+                if k == i or k == j:
+                    continue
+                nearest = np.minimum(nearest, _center_distance(geom, x, y))
+            seam = inside & (di < nearest) & (dj < nearest)
+            if float(seam.sum()) * step * step >= min_area_m2:
+                out.append((i, j))
+    return out
+
+
+def _center_distance(geom: StripGeometry, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+    _, sample, ok = geom.invert(x, y)
+    dist = np.abs(sample - geom.sensor.center_px) * geom.sensor.gsd_cross_m
+    return np.where(ok, dist, np.inf)
 
 
 def strip_geometry(traj: Trajectory, strip: Strip, sensor: Sensor) -> StripGeometry:

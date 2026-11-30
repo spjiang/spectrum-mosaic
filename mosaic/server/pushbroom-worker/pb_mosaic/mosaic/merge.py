@@ -24,6 +24,10 @@ NODATA = 0
 READ_GAP_LINES = 16
 # 一块成果最多这么大。块再大读写也不会更连续，反而取消要等更久、进度更新更稀
 MAX_BLOCK_BYTES = 256 << 20
+# 两条航带到狭缝中线的距离相差这么多米时，显示用的亮度过渡结束。
+# 离开接缝 1 米，一条距离减 1 米、另一条加 1 米，差值增加 2 米，
+# 所以目视过渡大约落在接缝两侧各 1 米。只用于预览和显示图，不写进立方体。
+DISPLAY_FEATHER_M = 2.0
 
 
 class Cancelled(Exception):
@@ -45,6 +49,22 @@ class _StripBox:
     r1: int
     c0: int
     c1: int
+
+
+@dataclass
+class Coverage:
+    """一块成果上每个像元的来源。line2 < 0 表示没有第二条航带。
+
+    gap_m 是两条航带到各自狭缝中线的距离之差（米）。接缝上接近 0，
+    只被一条航带盖住时为 inf。硬切仍用 line/samp；gap_m 只给显示过渡用。
+    """
+
+    line: np.ndarray
+    samp: np.ndarray
+    strip_id: np.ndarray
+    line2: np.ndarray
+    samp2: np.ndarray
+    gap_m: np.ndarray
 
 
 def strip_boxes(geoms: list[StripGeometry], grid: OutputGrid) -> list[_StripBox]:
@@ -69,11 +89,21 @@ def select_block(
     boxes: list[_StripBox], grid: OutputGrid, r0: int, r1: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """成果行 [r0, r1) 每个像元选哪条航带的哪一行哪一列。没有覆盖的 line = -1。"""
+    cov = select_coverage(boxes, grid, r0, r1)
+    return cov.line, cov.samp, cov.strip_id
+
+
+def select_coverage(boxes: list[_StripBox], grid: OutputGrid, r0: int, r1: int) -> Coverage:
+    """同 select_block，并记下第二近的航带以及两条到中线的距离差。"""
     rows = r1 - r0
     best = np.full((rows, grid.width), np.inf, dtype=np.float32)
+    second = np.full((rows, grid.width), np.inf, dtype=np.float32)
     line = np.full((rows, grid.width), -1, dtype=np.int64)
     samp = np.zeros((rows, grid.width), dtype=np.int32)
     strip_id = np.full((rows, grid.width), -1, dtype=np.int16)
+    line2 = np.full((rows, grid.width), -1, dtype=np.int64)
+    samp2 = np.zeros((rows, grid.width), dtype=np.int32)
+    gsd = float(boxes[0].geom.sensor.gsd_cross_m) if boxes else 1.0
     for box in boxes:
         a, b = max(r0, box.r0), min(r1, box.r1)
         if a >= b or box.c0 >= box.c1:
@@ -88,16 +118,58 @@ def select_block(
         ok = ok.reshape(qx.shape)
         score = np.abs(si - box.geom.sensor.center_px).astype(np.float32)
         view = (slice(a - r0, b - r0), slice(box.c0, box.c1))
-        take = ok & (score < best[view])
-        if not take.any():
+        cur_best = best[view]
+        cur_second = second[view]
+        cur_line = line[view]
+        cur_samp = samp[view]
+        take = ok & (score < cur_best)
+        # 比当前第二名更近、但又不是第一名
+        mid = ok & ~take & (score < cur_second)
+        # 新的第一名把原来的第一名挤成第二名
+        promote = take & np.isfinite(cur_best)
+        if not take.any() and not mid.any():
             continue
         li_n = np.clip(np.rint(li), 0, box.geom.n - 1).astype(np.int64) + box.geom.strip.line_start
         si_n = np.clip(np.rint(si), 0, box.geom.sensor.samples - 1).astype(np.int32)
-        best[view] = np.where(take, score, best[view])
+        new_second = np.where(promote, cur_best, cur_second)
+        new_line2 = np.where(promote, cur_line, line2[view])
+        new_samp2 = np.where(promote, cur_samp, samp2[view])
+        new_second = np.where(mid, score, new_second)
+        new_line2 = np.where(mid, li_n, new_line2)
+        new_samp2 = np.where(mid, si_n, new_samp2)
+        second[view] = new_second
+        line2[view] = new_line2
+        samp2[view] = new_samp2
+        best[view] = np.where(take, score, cur_best)
         line[view] = np.where(take, li_n, line[view])
         samp[view] = np.where(take, si_n, samp[view])
         strip_id[view] = np.where(take, box.geom.strip.index, strip_id[view])
-    return line, samp, strip_id
+    gap = np.full(best.shape, np.inf, dtype=np.float32)
+    both = np.isfinite(second)
+    gap[both] = (second[both] - best[both]) * np.float32(gsd)
+    return Coverage(line, samp, strip_id, line2, samp2, gap)
+
+
+def feather_rgb(
+    winner: np.ndarray,
+    runner: np.ndarray,
+    gap_m: np.ndarray,
+    feather_m: float = DISPLAY_FEATHER_M,
+) -> np.ndarray:
+    """显示用 RGB 在接缝附近按到中线的距离混合。立方体不走这里。
+
+    winner、runner 形状都是 (行, 波段, 列)，uint16。gap_m 为 (行, 列)。
+    无数据（DN 为 0）不参与混合，避免把空洞抹进邻接航带。
+    """
+    if feather_m <= 0 or winner.size == 0:
+        return winner
+    weight = np.clip(0.5 + 0.5 * gap_m / feather_m, 0.5, 1.0).astype(np.float32)
+    winner_ok = np.any(winner != NODATA, axis=1)
+    runner_ok = np.any(runner != NODATA, axis=1)
+    mix = np.isfinite(gap_m) & (gap_m < feather_m) & winner_ok & runner_ok
+    blended = weight[:, None, :] * winner.astype(np.float32) + (1.0 - weight)[:, None, :] * runner.astype(np.float32)
+    out = np.where(mix[:, None, :], blended, winner.astype(np.float32))
+    return np.rint(np.clip(out, 0, np.iinfo(np.uint16).max)).astype(np.uint16)
 
 
 def _read_lines(cube: np.memmap, lines: np.ndarray, band_idx: np.ndarray | None) -> np.ndarray:
@@ -124,8 +196,12 @@ def _gather(
     max_cache_lines: int,
     stats: MosaicStats,
     cancelled: Callable[[], bool] | None = None,
+    record: bool = True,
 ) -> None:
-    """把选中的原始像元填进 out。一块用到的原始行太多时按成果行再切小，原始行缓存不超预算。"""
+    """把选中的原始像元填进 out。一块用到的原始行太多时按成果行再切小，原始行缓存不超预算。
+
+    record 为假时不计入统计。显示过渡再读第二名航带时用，避免把同一块像元算两次。
+    """
     rows = out.shape[0]
     stack = [(0, rows)]
     while stack:
@@ -145,8 +221,9 @@ def _gather(
         data = _read_lines(cube, uniq, band_idx)
         pos = np.searchsorted(uniq, src_lines)
         out[a + rr, :, cc] = data[pos, :, samp[a:b][rr, cc]]
-        stats.source_lines_read += int(uniq.size)
-        stats.valid_pixels += int(rr.size)
+        if record:
+            stats.source_lines_read += int(uniq.size)
+            stats.valid_pixels += int(rr.size)
 
 
 def rows_per_block(grid: OutputGrid, n_bands: int, samples: int, budget_bytes: int, overlap: float) -> int:
@@ -158,6 +235,29 @@ def rows_per_block(grid: OutputGrid, n_bands: int, samples: int, budget_bytes: i
     return max(8, min(rows, 2048, MAX_BLOCK_BYTES // max(1, out_row)))
 
 
+def _shown_rgb(
+    cube: np.memmap,
+    band_idx: np.ndarray | None,
+    rgb: np.ndarray,
+    cov: Coverage,
+    positions: np.ndarray,
+    feather_m: float,
+    max_cache_lines: int,
+    stats: MosaicStats,
+    cancelled: Callable[[], bool] | None,
+) -> np.ndarray:
+    """硬切 RGB 的拷贝；接缝附近再读第二名航带，只混合这三个显示波段。"""
+    if feather_m <= 0 or not np.isfinite(cov.gap_m).any():
+        return rgb
+    use = np.isfinite(cov.gap_m) & (cov.gap_m < feather_m) & (cov.line2 >= 0)
+    if not use.any():
+        return rgb
+    src_bands = positions if band_idx is None else np.asarray(band_idx, dtype=np.int64)[positions]
+    runner = np.zeros_like(rgb)
+    _gather(cube, src_bands, cov.line2, cov.samp2, use, runner, max_cache_lines, stats, cancelled, record=False)
+    return feather_rgb(rgb, runner, cov.gap_m, feather_m)
+
+
 def write_mosaic(
     cube: np.memmap,
     geoms: list[StripGeometry],
@@ -166,11 +266,18 @@ def write_mosaic(
     *,
     band_idx: np.ndarray | None,
     budget_bytes: int,
-    on_block: Callable[[int, int, np.ndarray], None] | None = None,
+    on_block: Callable[..., None] | None = None,
+    rgb_positions: list[int] | None = None,
+    feather_m: float = 0.0,
     progress: Callable[[float, str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> MosaicStats:
-    """写 BIL 立方体到 out_path。每写完一块成果行 [r0, r1) 调一次 on_block(r0, r1, (行, 波段, 列))。"""
+    """写 BIL 立方体到 out_path。立方体按离中线最近的航带硬切，DN 不混合。
+
+    给出 rgb_positions 时，每块额外回调 on_block(r0, r1, rgb, shown)：
+    rgb 与立方体一致，shown 是接缝附近做过亮度过渡的显示用 RGB，形状都是 (行, 3, 列)。
+    未给 rgb_positions 时，回调仍是 on_block(r0, r1, (行, 波段, 列))。
+    """
     nb = cube.shape[1] if band_idx is None else int(band_idx.size)
     samples = cube.shape[2]
     boxes = strip_boxes(geoms, grid)
@@ -186,7 +293,8 @@ def write_mosaic(
                 if cancelled and cancelled():
                     raise Cancelled()
                 r1 = min(grid.height, r0 + block)
-                line, samp, strip_id = select_block(boxes, grid, r0, r1)
+                cov = select_coverage(boxes, grid, r0, r1)
+                line, samp, strip_id = cov.line, cov.samp, cov.strip_id
                 valid = line >= 0
                 out = np.full((r1 - r0, nb, grid.width), NODATA, dtype=cube.dtype)
                 if valid.any():
@@ -195,7 +303,15 @@ def write_mosaic(
                     for i, n in zip(ids.tolist(), counts.tolist()):
                         stats.strip_pixels[int(i)] = stats.strip_pixels.get(int(i), 0) + int(n)
                 if on_block:
-                    on_block(r0, r1, out)
+                    if rgb_positions is None:
+                        on_block(r0, r1, out)
+                    else:
+                        pos = np.asarray(rgb_positions, dtype=np.int64)
+                        rgb = np.ascontiguousarray(out[:, pos, :])
+                        shown = _shown_rgb(
+                            cube, band_idx, rgb, cov, pos, feather_m, max_cache_lines, stats, cancelled
+                        )
+                        on_block(r0, r1, rgb, shown)
                 fh.write(out.tobytes(order="C"))
                 stats.bytes_written += out.nbytes
                 if progress:

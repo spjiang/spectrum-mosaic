@@ -2,6 +2,7 @@
 
 import json
 import uuid
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -254,22 +255,22 @@ class _SettingsDb:
 
 def test_seed_grants_workbench_once_to_roles_that_can_execute():
     db = _SettingsDb({RBAC_KEY: {"executor": ["execute", "jobs"], "viewer": ["jobs"]}})
-    assert seed_new_menus(db) == ["pushbroom_workbench"]
+    assert seed_new_menus(db) == ["pushbroom_workbench", "pushbroom_guide"]
     saved = db.rows[RBAC_KEY].value
-    assert saved["executor"] == ["execute", "jobs", "pushbroom_workbench"]
+    assert saved["executor"] == ["execute", "jobs", "pushbroom_workbench", "pushbroom_guide"]
     assert saved["viewer"] == ["jobs"]
     # 管理员之后收回，再启动不会补回来
     db.rows[RBAC_KEY].value = {"executor": ["execute", "jobs"], "viewer": ["jobs"]}
     assert seed_new_menus(db) == []
-    assert db.rows[SEEDED_KEY].value == {"keys": ["pushbroom_workbench"]}
+    assert db.rows[SEEDED_KEY].value == {"keys": ["pushbroom_guide", "pushbroom_workbench"]}
 
 
 def test_seed_does_not_regrant_after_old_pushbroom_menus_were_seeded():
     db = _SettingsDb(
         {RBAC_KEY: {"executor": ["execute", "jobs"]}, SEEDED_KEY: {"keys": ["pushbroom_jobs", "pushbroom_new"]}}
     )
-    assert seed_new_menus(db) == []
-    assert db.rows[RBAC_KEY].value["executor"] == ["execute", "jobs"]
+    assert seed_new_menus(db) == ["pushbroom_guide"]
+    assert db.rows[RBAC_KEY].value["executor"] == ["execute", "jobs", "pushbroom_guide"]
 
 
 def test_seed_without_saved_mapping_only_records_marker():
@@ -349,3 +350,50 @@ def test_create_job_copies_the_matched_mount(tmp_path, monkeypatch):
     assert seen["args"] == ("FigSpec_X", "2026-04-19T05:10:43+00:00")
     assert job.params["along_offset_m"] == 1.3 and job.params["boresight_px"] == -30.0
     assert job.params["mount_profile"] == {"id": str(profile.id), "name": "0419 安装", "source": "date"}
+
+
+def test_hide_flight_rejects_active_job(monkeypatch):
+    monkeypatch.setattr(svc, "record_audit", lambda *a, **k: None)
+    db = MagicMock()
+    db.scalar.return_value = 1
+    with pytest.raises(HTTPException) as exc:
+        svc.hide_flight(db, SimpleNamespace(id=1), "/data/input/pushbroom/A", "/data/input/pushbroom", Settings())
+    assert exc.value.status_code == 409
+    db.add.assert_not_called()
+
+
+def test_hide_flight_marks_directory(monkeypatch):
+    monkeypatch.setattr(svc, "record_audit", lambda *a, **k: None)
+    db = MagicMock()
+    db.scalar.return_value = 0
+    db.get.return_value = None
+    key = svc.hide_flight(db, SimpleNamespace(id=3), "/data/input/pushbroom/A", "/data/input/pushbroom", Settings())
+    added = db.add.call_args.args[0]
+    assert added.input_dir == key and added.deleted_by == 3
+
+
+def test_drop_hidden_skips_marked_directory():
+    db = MagicMock()
+    marked = str(Path("/data/input/pushbroom/A").resolve())
+    db.scalars.return_value = [marked]
+    checks = [
+        FlightCheck(input_dir="/data/input/pushbroom/A", name="A"),
+        FlightCheck(input_dir="/data/input/pushbroom/B", name="B"),
+    ]
+    assert [c.name for c in svc.drop_hidden(db, checks)] == ["B"]
+
+
+def test_restore_flight_removes_hide(monkeypatch):
+    seen = {}
+
+    def audit(_db, _user_id, action, detail=None):
+        seen["action"] = action
+        seen["detail"] = detail
+
+    monkeypatch.setattr(svc, "record_audit", audit)
+    row = SimpleNamespace(input_dir="/data/input/pushbroom/A")
+    db = MagicMock()
+    db.get.return_value = row
+    assert svc.restore_flight(db, SimpleNamespace(id=1), "/data/input/pushbroom/A") is True
+    db.delete.assert_called_once_with(row)
+    assert seen["action"] == "pushbroom.flight.restore"

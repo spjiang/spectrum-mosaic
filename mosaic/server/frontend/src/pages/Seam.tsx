@@ -71,7 +71,7 @@ export default function SeamPage() {
     return (
       <Card
         className="seam-page-card is-editor"
-        title={`拼接线处理 ${editing ? formatNo(editing.seq) : ""}`}
+        title={`拼接线 ${editing ? formatNo(editing.seq) : ""}`}
         extra={<Button onClick={() => setParams({})}>返回记录</Button>}
       >
         <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
@@ -93,11 +93,11 @@ export default function SeamPage() {
   return (
     <Card
       className="seam-page-card"
-      title="拼接线处理记录"
+      title="拼接线"
       extra={
         allow ? (
           <Button type="primary" icon={<PlusOutlined />} onClick={() => setOpen(true)}>
-            新建拼接线处理
+            新建拼接线
           </Button>
         ) : null
       }
@@ -148,7 +148,7 @@ export default function SeamPage() {
         ]}
       />
       <Modal
-        title="新建拼接线处理"
+        title="新建拼接线"
         open={open}
         okText="创建"
         cancelText="取消"

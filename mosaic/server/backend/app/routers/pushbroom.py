@@ -21,6 +21,8 @@ from app.models import PushbroomJob, User
 from app.services import pushbroom as svc
 from app.services import pushbroom_calibration as calibration
 from app.services import pushbroom_mounts as mounts
+from app.services import pushbroom_process as process
+from app.services import pushbroom_schemes as schemes
 from app.services.audit import record_audit
 from app.services.deps import get_mq
 from app.services.mq import PB_QUEUE_JOBS, MQPublisher, queue_stats
@@ -62,6 +64,20 @@ class JobCreate(BaseModel):
     input_dir: str
     title: str = Field(default="", max_length=120)
     params: PushbroomParams = Field(default_factory=PushbroomParams)
+    # 不填则用全局参数配置。填了用这一套推扫处理方案，和框幅方案无关
+    scheme_id: uuid.UUID | None = None
+
+
+class SchemeBody(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+    description: str = Field(default="", max_length=200)
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
+class SchemeUpdate(BaseModel):
+    name: str | None = Field(default=None, max_length=64)
+    description: str | None = Field(default=None, max_length=200)
+    values: dict[str, Any] | None = None
 
 
 class CheckBody(BaseModel):
@@ -86,6 +102,10 @@ class MountUpdateBody(BaseModel):
 
 class FlightMountBody(BaseModel):
     profile_id: uuid.UUID | None = None
+
+
+class ProcessBody(BaseModel):
+    values: dict[str, Any]
 
 
 DOWNLOAD_TICKET_SECONDS = 300
@@ -232,7 +252,7 @@ def list_mounts(
     user: User = Depends(require_roles("admin")),
 ) -> dict[str, Any]:
     input_root, _ = svc.roots_for(user, settings, admin=True)
-    checks = [quick_check(p) for p in find_flights(input_root)]
+    checks = svc.drop_hidden(db, [quick_check(p) for p in find_flights(input_root)])
     pairs = [(c.name, c.flight.get("started_at")) for c in checks if c.ok]
     profiles = mounts.load_profiles(db)
     counts = mounts.count_matches(profiles, mounts.load_overrides(db), pairs)
@@ -302,9 +322,22 @@ def flights(
 ) -> dict[str, Any]:
     admin = is_admin(user)
     input_root, output_root = svc.roots_for(user, settings, admin=admin)
-    checks = [quick_check(p) for p in find_flights(input_root)]
+    checks = svc.drop_hidden(db, [quick_check(p) for p in find_flights(input_root)])
     items = svc.flight_items(db, checks, owner_id=None if admin else user.id)
     return {"input_root": input_root, "output_root": output_root, "items": items}
+
+
+@router.delete("/flights")
+def hide_flight(
+    input_dir: str,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(require_enabled),
+    user: User = Depends(require_roles("executor", "admin")),
+) -> dict[str, Any]:
+    admin = is_admin(user)
+    input_root, _ = svc.roots_for(user, settings, admin=admin)
+    key = svc.hide_flight(db, user, input_dir, input_root, settings)
+    return {"ok": True, "input_dir": key}
 
 
 @router.post("/check")
@@ -317,7 +350,89 @@ def check(
     admin = is_admin(user)
     input_root, _ = svc.roots_for(user, settings, admin=admin)
     inp = svc.assert_input_allowed(body.input_dir, input_root, settings)
-    return svc.flight_items(db, [quick_check(inp)], owner_id=None if admin else user.id)[0]
+    checked = quick_check(inp)
+    if checked.ok:
+        svc.restore_flight(db, user, str(inp))
+    return svc.flight_items(db, [checked], owner_id=None if admin else user.id)[0]
+
+
+@router.get("/process")
+def get_process(
+    db: Session = Depends(get_db),
+    _settings: Settings = Depends(require_enabled),
+    _user: User = Depends(require_roles("executor", "configurator", "admin")),
+) -> dict[str, Any]:
+    return process.catalog(db)
+
+
+@router.put("/process")
+def put_process(
+    body: ProcessBody,
+    db: Session = Depends(get_db),
+    _settings: Settings = Depends(require_enabled),
+    user: User = Depends(require_roles("configurator", "admin")),
+) -> dict[str, Any]:
+    values = process.save(db, body.values)
+    record_audit(db, user.id, "pushbroom.process", {"keys": len(values)})
+    return process.catalog(db)
+
+
+@router.get("/schemes")
+def list_schemes(
+    db: Session = Depends(get_db),
+    _settings: Settings = Depends(require_enabled),
+    _user: User = Depends(require_roles("executor", "configurator", "admin")),
+) -> list[dict[str, Any]]:
+    return schemes.list_schemes(db)
+
+
+@router.post("/schemes")
+def create_scheme(
+    body: SchemeBody,
+    db: Session = Depends(get_db),
+    _settings: Settings = Depends(require_enabled),
+    user: User = Depends(require_roles("configurator", "admin")),
+) -> dict[str, Any]:
+    row = schemes.create_scheme(db, user=user, name=body.name, description=body.description, values=body.values)
+    record_audit(db, user.id, "pushbroom.scheme.create", {"id": str(row.id), "name": row.name})
+    return schemes.detail(db, row)
+
+
+@router.get("/schemes/{scheme_id}")
+def get_scheme(
+    scheme_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _settings: Settings = Depends(require_enabled),
+    _user: User = Depends(require_roles("executor", "configurator", "admin")),
+) -> dict[str, Any]:
+    return schemes.detail(db, schemes.get_scheme(db, scheme_id))
+
+
+@router.put("/schemes/{scheme_id}")
+def update_scheme(
+    scheme_id: uuid.UUID,
+    body: SchemeUpdate,
+    db: Session = Depends(get_db),
+    _settings: Settings = Depends(require_enabled),
+    user: User = Depends(require_roles("configurator", "admin")),
+) -> dict[str, Any]:
+    row = schemes.update_scheme(db, scheme_id, name=body.name, description=body.description, values=body.values)
+    record_audit(db, user.id, "pushbroom.scheme.update", {"id": str(row.id), "name": row.name})
+    return schemes.detail(db, row)
+
+
+@router.delete("/schemes/{scheme_id}")
+def delete_scheme(
+    scheme_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _settings: Settings = Depends(require_enabled),
+    user: User = Depends(require_roles("configurator", "admin")),
+) -> dict[str, bool]:
+    row = schemes.get_scheme(db, scheme_id)
+    name = row.name
+    schemes.delete_scheme(db, scheme_id)
+    record_audit(db, user.id, "pushbroom.scheme.delete", {"id": str(scheme_id), "name": name})
+    return {"ok": True}
 
 
 @router.post("/jobs")
@@ -339,6 +454,7 @@ def create_job(
         input_dir=body.input_dir,
         title=body.title,
         params=body.params.model_dump(exclude_none=True),
+        scheme_id=body.scheme_id,
     )
     record_audit(db, user.id, "pushbroom.create", {"job_id": str(job.id), "seq": job.seq, "input_dir": job.input_dir})
     return _out(db, job)

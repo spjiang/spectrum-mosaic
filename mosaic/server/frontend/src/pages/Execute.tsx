@@ -336,7 +336,7 @@ export default function ExecutePage() {
           setGsdNote("");
           setCameraNote(
             r.camera_label
-              ? `相机：${r.camera_label}（${r.camera_detected ? "自动识别" : "处理方案指定"}）` +
+              ? `相机：${r.camera_label}（${r.camera_detected ? "自动识别" : "参数方案指定"}）` +
                   `，${r.n_color ?? 0} 张 Color` +
                   ((r.n_ms_bands ?? 0) > 0 ? ` + ${r.n_ms_bands} 个多光谱波段` : "，无多光谱")
               : "",
@@ -415,7 +415,7 @@ export default function ExecutePage() {
   return (
     <Row gutter={[16, 16]}>
       <Col xs={24} xl={10}>
-        <Card className="mosaic-panel" title="新建处理">
+        <Card className="mosaic-panel" title="提交任务">
           <Space direction="vertical" style={{ width: "100%" }} size="middle">
             {!allowRun && (
               <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
@@ -438,11 +438,11 @@ export default function ExecutePage() {
             </div>
             <div>
               <FieldHelp
-                label="处理方案"
+                label="参数方案"
                 help="决定波段、格网和算法参数。全波段选「标准全波段」，只看彩色选「RGB 快速预览」。这里只选择，不要改方案内容。"
               />
               <Select
-                placeholder="选择处理方案"
+                placeholder="选择参数方案"
                 disabled={!allowRun}
                 style={{ width: "100%", marginTop: 6 }}
                 options={profiles.map((p) => ({
@@ -729,7 +729,7 @@ export default function ExecutePage() {
                   return;
                 }
                 if (!profileId) {
-                  message.warning("请选择处理方案");
+                  message.warning("请选择参数方案");
                   return;
                 }
                 if (!inputDir.trim()) {

@@ -239,10 +239,34 @@ class PushbroomMountProfile(Base):
     along_se_m: Mapped[float] = mapped_column(Float)
     boresight_px: Mapped[float] = mapped_column(Float)
     boresight_se_px: Mapped[float] = mapped_column(Float)
+    # +1 像元向航迹右侧增加，-1 向左侧。旧配置没有这一列时按 FS-60C 的 -1
+    sample_sign: Mapped[int] = mapped_column(Integer, default=-1)
     flights: Mapped[list] = mapped_column(JSONB, default=list)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
+class PushbroomProcessScheme(Base):
+    """推扫处理方案。提交拼图时可选；不选则用全局参数配置。"""
+
+    __tablename__ = "pushbroom_process_schemes"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(Text, unique=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    values: Mapped[dict] = mapped_column(JSONB, default=dict)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
+class PushbroomFlightHide(Base):
+    """从架次列表逻辑删除的目录。原始数据仍在磁盘上。"""
+
+    __tablename__ = "pushbroom_flight_hides"
+    input_dir: Mapped[str] = mapped_column(Text, primary_key=True)
+    deleted_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 
 
 class PushbroomFlightProfile(Base):

@@ -18,7 +18,10 @@ export type MenuKey =
   | "execute"
   | "incremental"
   | "pushbroom_workbench"
+  | "pushbroom_guide"
   | "pushbroom_mounts"
+  | "pushbroom_params"
+  | "pushbroom_schemes"
   | "profiles"
   | "jobs"
   | "seam"
@@ -32,9 +35,9 @@ export type MenuKey =
   | "audit"
   | "cli";
 
-export type MenuGroup = "框幅拼图" | "推扫拼图" | "辅助工具" | "系统管理" | "组织管理";
+export type MenuGroup = "框幅拼图" | "推扫拼图" | "文档中心" | "辅助工具" | "系统管理" | "组织管理";
 
-export type MenuSubgroup = "增量拼图";
+export type MenuSubgroup = never;
 
 /** 需要后端开关才出现的功能。关闭时菜单、角色和权限页都不列。 */
 export type MenuFeature = "pushbroom";
@@ -59,8 +62,9 @@ export type MenuGroupDef = {
 
 // siderKey 沿用旧值，用户已展开的菜单状态不受影响
 export const MENU_GROUPS: MenuGroupDef[] = [
-  { id: "框幅拼图", siderKey: "proc", subgroups: [{ id: "增量拼图", siderKey: "incr" }] },
+  { id: "框幅拼图", siderKey: "proc" },
   { id: "推扫拼图", siderKey: "pushbroom" },
+  { id: "文档中心", siderKey: "docs" },
   { id: "辅助工具", siderKey: "tools" },
   { id: "系统管理", siderKey: "sys" },
   { id: "组织管理", siderKey: "rbac" },
@@ -77,18 +81,21 @@ export function catalogFor(features: Features): MenuDef[] {
 }
 
 export const MENU_CATALOG: MenuDef[] = [
-  { key: "execute", label: "新建处理", path: "/execute", group: "框幅拼图", roles: ["admin", "executor"], hint: "创建正射与 DSM 处理任务" },
-  { key: "incremental", label: "测区管理", path: "/incremental", group: "框幅拼图", sub: "增量拼图", roles: ["admin", "executor"], hint: "分页管理测区，进入后收片并在同一条任务上拼图" },
-  { key: "profiles", label: "处理方案", path: "/profiles", group: "框幅拼图", roles: ["admin", "configurator", "executor", "viewer"], hint: "查看与维护处理参数方案" },
-  { key: "jobs", label: "处理记录", path: "/jobs", group: "框幅拼图", roles: ["admin", "configurator", "executor", "viewer"], hint: "查看任务进度、结果与历史" },
-  { key: "seam", label: "拼接线处理", path: "/seam", group: "框幅拼图", roles: ["admin", "configurator", "executor", "viewer"], hint: "新建拼接线处理，选择任务后进入处理" },
-  { key: "pushbroom_workbench", label: "推扫拼图", path: "/pushbroom", group: "推扫拼图", feature: "pushbroom", roles: ["admin", "executor"], hint: "选架次、提交拼图、看进度和结果、下载成果" },
-  { key: "pushbroom_mounts", label: "安装配置", path: "/pushbroom/mounts", group: "推扫拼图", feature: "pushbroom", roles: ["admin"], hint: "按生效日期管理相机安装配置，新建时用往返航带标定" },
+  { key: "execute", label: "提交任务", path: "/execute", group: "框幅拼图", roles: ["admin", "executor"], hint: "提交一次框幅正射和 DSM 任务" },
+  { key: "jobs", label: "任务记录", path: "/jobs", group: "框幅拼图", roles: ["admin", "configurator", "executor", "viewer"], hint: "查看框幅任务的进度、成果和历史" },
+  { key: "profiles", label: "参数方案", path: "/profiles", group: "框幅拼图", roles: ["admin", "configurator", "executor", "viewer"], hint: "框幅任务使用的参数模板，和推扫的任务方案不是同一套" },
+  { key: "seam", label: "拼接线", path: "/seam", group: "框幅拼图", roles: ["admin", "configurator", "executor", "viewer"], hint: "在已有正射成果上调整拼接线" },
+  { key: "incremental", label: "增量测区", path: "/incremental", group: "框幅拼图", roles: ["admin", "executor"], hint: "按测区持续收片，并在同一条任务上增量拼图" },
+  { key: "pushbroom_workbench", label: "架次任务", path: "/pushbroom", group: "推扫拼图", feature: "pushbroom", roles: ["admin", "executor"], hint: "选择架次、提交拼图、查看进度和下载成果" },
+  { key: "pushbroom_schemes", label: "任务方案", path: "/pushbroom/schemes", group: "推扫拼图", feature: "pushbroom", roles: ["admin", "configurator", "executor"], hint: "推扫任务可选的参数模板。不选时用全局参数" },
+  { key: "pushbroom_params", label: "全局参数", path: "/pushbroom/params", group: "推扫拼图", feature: "pushbroom", roles: ["admin", "configurator"], hint: "没选任务方案时使用的推扫参数，标定也用这组值" },
+  { key: "pushbroom_mounts", label: "安装标定", path: "/pushbroom/mounts", group: "推扫拼图", feature: "pushbroom", roles: ["admin"], hint: "相机相对定位点的安装参数，拆装后重新标定" },
+  { key: "cli", label: "框幅拼图手册", path: "/cli", group: "文档中心", roles: ["admin", "configurator", "executor", "viewer"], hint: "框幅正射的流程、算法与参数说明" },
+  { key: "pushbroom_guide", label: "推扫拼图手册", path: "/pushbroom/guide", group: "文档中心", feature: "pushbroom", roles: ["admin", "executor"], hint: "用图说明推扫从架次到成果的每一步" },
   { key: "worker", label: "计算节点", path: "/worker", group: "系统管理", roles: ["admin"], hint: "监控计算进程与任务队列" },
   { key: "health", label: "系统监控", path: "/health", group: "系统管理", roles: ["admin"], hint: "查看数据库、消息队列与计算服务状态" },
   { key: "settings", label: "系统配置", path: "/settings", group: "系统管理", roles: ["admin", "configurator"], hint: "配置数据路径等运行参数" },
   { key: "inspect", label: "影像查看", path: "/inspect", group: "辅助工具", roles: ["admin", "configurator", "executor", "viewer"], hint: "上传 TIF / JPG，查看元数据与像元" },
-  { key: "cli", label: "使用文档", path: "/cli", group: "辅助工具", roles: ["admin", "configurator", "executor", "viewer"], hint: "流程、算法与参数说明" },
   { key: "users", label: "用户管理", path: "/users", group: "组织管理", roles: ["admin"], hint: "维护账号、状态与角色分配" },
   { key: "roles", label: "角色管理", path: "/roles", group: "组织管理", roles: ["admin"], hint: "维护系统角色与授权用户" },
   { key: "permissions", label: "权限管理", path: "/permissions", group: "组织管理", roles: ["admin"], hint: "维护功能权限及授权角色" },

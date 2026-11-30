@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -26,10 +26,11 @@ from pb_mosaic.geom.strips import split_strips
 from pb_mosaic.geom.trajectory import Trajectory, build_trajectory
 from pb_mosaic.ingest.flight import Flight, FlightError, check_flight
 from pb_mosaic.license_check import LicenseError, enforce_license_or_raise
-from pb_mosaic.mosaic.align import AlignParams, AlignResult, align_strips
+from pb_mosaic.mosaic.align import AlignResult, align_strips, no_reliable_overlap
 from pb_mosaic.mosaic.merge import Cancelled, write_mosaic
-from pb_mosaic.mosaic.refine import RefineParams, RefineResult, refine_strips
-from pb_mosaic.mosaic.tiepoints import TieParams, TieResult, bend_strips
+from pb_mosaic.mosaic.refine import RefineResult, refine_strips
+from pb_mosaic.mosaic.tiepoints import TieResult, bend_strips
+from pb_mosaic.process_params import bind_process, proc, reset_process
 from pb_mosaic.products.envi_out import write_mosaic_header
 from pb_mosaic.products.footprints import write_footprints, write_trajectory_csv
 from pb_mosaic.products.preview import RgbSink, rgb_positions, stretch_to_png, write_display_rgb
@@ -82,6 +83,7 @@ class JobParams:
     refine: bool = True
     tiepoints: bool = True
     sensor: dict[str, Any] = field(default_factory=dict)
+    process: dict[str, Any] | None = None
     ignored: list[str] = field(default_factory=list)
 
     @classmethod
@@ -111,6 +113,12 @@ class JobParams:
         for key in SENSOR_KEYS:
             if raw.get(key) is not None:
                 p.sensor[key] = raw.pop(key)
+        # 方案名只给页面回看，计算不用
+        raw.pop("process_scheme", None)
+        process = raw.pop("process", None)
+        if process is not None and not isinstance(process, dict):
+            raise PipelineError("处理参数格式不对")
+        p.process = process
         p.ignored = sorted(raw)
         return p
 
@@ -123,6 +131,8 @@ class JobParams:
             "tiepoints": self.tiepoints,
         }
         out.update(self.sensor)
+        if self.process:
+            out["process"] = self.process
         return out
 
 
@@ -256,11 +266,13 @@ def solve_geometry(
     def read_band(l0: int, l1: int) -> np.ndarray:
         return np.asarray(cube[l0:l1, ab, :])
 
+    from pb_mosaic.process_params import proc
+
     alignment = align_strips(
         geoms,
         read_band,
         traj.epsg,
-        AlignParams(enabled=params.align),
+        proc().align_params(params.align),
         cancelled=cancelled,
         progress=lambda f, m: st.progress(RIGID_SHARE * f, m, force=True),
     )
@@ -276,7 +288,7 @@ def solve_geometry(
             geoms,
             read_band,
             traj.epsg,
-            RefineParams(enabled=enabled),
+            proc().refine_params(enabled),
             cancelled=cancelled,
             progress=lambda f, m: st.progress(RIGID_SHARE + (TIE_START - RIGID_SHARE) * f, m, force=True),
         )
@@ -293,7 +305,7 @@ def solve_geometry(
         geoms,
         read_band,
         traj.epsg,
-        TieParams(enabled=tie_on),
+        proc().tie_params(tie_on),
         cancelled=cancelled,
         progress=lambda f, m: st.progress(TIE_START + (1.0 - TIE_START) * f, m, force=True),
     )
@@ -310,9 +322,74 @@ def _require_license() -> None:
         raise PipelineError(str(exc)) from exc
 
 
+def _heading_apart(a: float, b: float) -> float:
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+def _match_sample_sign(flight: Flight, traj: Trajectory, strips: list, sensor: Sensor) -> tuple[Sensor, str | None]:
+    """内置像元方向对不上时，用相邻往返航带试一次反方向。任务参数里写了 sample_sign 的不调用。"""
+    from pb_mosaic.geom.calibration import better_sample_sign
+    from pb_mosaic.mosaic.align import _intersect, _measure_pair
+
+    from pb_mosaic.process_params import proc
+
+    pair_at = None
+    for i in range(len(strips) - 1):
+        if _heading_apart(strips[i].heading_deg, strips[i + 1].heading_deg) < 120.0:
+            continue
+        pair_at = i
+        break
+    if pair_at is None:
+        return sensor, None
+    cube = flight.open_cube()
+    band = _align_band(flight)
+
+    def read_band(l0: int, l1: int) -> np.ndarray:
+        return np.asarray(cube[l0:l1, band, :])
+
+    def peak_ncc(sens: Sensor) -> float:
+        geoms = [strip_geometry(traj, s, sens) for s in strips]
+        i = pair_at
+        box = _intersect(geoms[i].bounds(), geoms[i + 1].bounds())
+        align = proc().align_params(True)
+        if box is None or (box[2] - box[0]) * (box[3] - box[1]) < align.min_overlap_m2:
+            return -1.0
+        others = [g for k, g in enumerate(geoms) if k not in (i, i + 1)]
+        # 阈值放低，弱相关也留下，用来和反方向比较
+        measured = _measure_pair(
+            geoms[i], geoms[i + 1], others, box, read_band, traj.epsg, replace(align, min_ncc=-1.0)
+        )
+        return float(measured.candidates[0].ncc) if measured.candidates else -1.0
+
+    current = peak_ncc(sensor)
+    flipped = Sensor(
+        samples=sensor.samples,
+        gsd_cross_m=sensor.gsd_cross_m,
+        center_px=sensor.center_px,
+        sign=-sensor.sign,
+        along_offset_m=sensor.along_offset_m,
+        flight_height_m=sensor.flight_height_m,
+    )
+    other = peak_ncc(flipped)
+    if not better_sample_sign(current, other):
+        return sensor, None
+    side = "向右" if flipped.sign > 0 else "向左"
+    log.info("sample_sign %s -> %s（相关性 %.2f → %.2f）", sensor.sign, flipped.sign, current, other)
+    return flipped, f"像元方向与内置 FS-60C 相反，按航带重叠改用{side}（{flipped.sign:+d}）"
+
+
 def calibrate_flight(input_dir: Path, raw_params: dict[str, Any] | None = None) -> dict[str, Any]:
     """只做到配准，给出本架次的安装参数自检。命令行 calibrate 用。"""
     _require_license()
+    raw = raw_params if isinstance(raw_params, dict) else None
+    token = bind_process(raw.get("process") if raw else None)
+    try:
+        return _calibrate_flight(input_dir, raw_params)
+    finally:
+        reset_process(token)
+
+
+def _calibrate_flight(input_dir: Path, raw_params: dict[str, Any] | None) -> dict[str, Any]:
     params = JobParams.from_dict(raw_params)
     flight = check_flight(input_dir)
     traj = build_trajectory(flight.gps)
@@ -320,8 +397,13 @@ def calibrate_flight(input_dir: Path, raw_params: dict[str, Any] | None = None) 
     if not strips:
         raise PipelineError("没有切出可用航带")
     sensor = sensor_from(flight.hdr, params.sensor)
+    sign_note = None
+    if "sample_sign" not in params.sensor:
+        sensor, sign_note = _match_sample_sign(flight, traj, strips, sensor)
+        if sign_note:
+            params.sensor["sample_sign"] = sensor.sign
     geo = solve_geometry(flight, traj, strips, sensor, params, _Stage(LogReporter(), {}, "P3_align"), None)
-    return {
+    out = {
         "flight": flight.name,
         "strips": len(strips),
         "sensor": sensor.as_dict(),
@@ -330,6 +412,9 @@ def calibrate_flight(input_dir: Path, raw_params: dict[str, Any] | None = None) 
         "refine": geo.refine.as_dict(),
         "calibration": geo.calibration,
     }
+    if sign_note:
+        out["sample_sign_note"] = sign_note
+    return out
 
 
 def run(
@@ -359,7 +444,10 @@ def run(
         if cancelled and cancelled():
             raise Cancelled()
 
+    raw = params if isinstance(params, dict) else None
+    token = None
     try:
+        token = bind_process(raw.get("process") if raw else None)
         # 成功时 _run 自己写报告，成果清单里报告的字节数才对得上
         return _run(input_dir, output_dir, params, reporter, check_cancel, cancelled, report, timings)
     except Cancelled:
@@ -373,6 +461,8 @@ def run(
         report["error"] = f"内部错误：{type(exc).__name__}: {exc}"
         raise
     finally:
+        if token is not None:
+            reset_process(token)
         if report["status"] != "succeeded":
             report["generated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             try:
@@ -422,7 +512,7 @@ def _run(
     st = _Stage(reporter, timings, "P2_strips")
     strips = split_strips(traj)
     if not strips:
-        raise PipelineError("没有切出可用航带：航迹全程在转弯、悬停，或直线段都短于 30 米")
+        raise PipelineError(f"没有切出可用航带：航迹全程在转弯、悬停，或直线段都短于 {proc().min_length_m:g} 米")
     sensor = sensor_from(flight.hdr, params.sensor)
     report["sensor"] = sensor.as_dict()
     report["sensor_source"] = describe_sources(sensor_sources(params.sensor))
@@ -441,6 +531,11 @@ def _run(
         report["warnings"].append(geo.calibration.warning)
         reporter.log(geo.calibration.warning, "warning")
     st.done(geo.note)
+    if no_reliable_overlap(geo.alignment, len(strips), params.align):
+        raise PipelineError("没有可靠的航带重叠，未做航带配准，接缝会错开。请核对像元方向和安装配置后再提交。")
+    if "可能错位" in geo.note or "没有可靠重叠" in geo.note:
+        report["warnings"].append(geo.note)
+        reporter.log(geo.note, "warning")
     check_cancel()
 
     st = _Stage(reporter, timings, "P4_mosaic")
@@ -458,7 +553,7 @@ def _run(
     display_tif = prod / f"{stem}_rgb_display.tif"
     png = prod / f"{stem}_preview.png"
     positions = rgb_positions(flight.hdr, band_idx)
-    sink = RgbSink(tif, grid, positions)
+    sink = RgbSink(tif, grid, feather=True)
     st.progress(
         0.0,
         f"格网 {grid.width} × {grid.height}，{grid.gsd * 100:.2f} cm，{nb} 波段，约 {cube_bytes / (1 << 30):.1f} GiB",
@@ -473,6 +568,8 @@ def _run(
             band_idx=band_idx,
             budget_bytes=int(max_memory_bytes() * MOSAIC_MEMORY_SHARE),
             on_block=sink,
+            rgb_positions=positions,
+            feather_m=proc().feather_m,
             progress=lambda f, m: st.progress(f, m),
             cancelled=cancelled,
         )
@@ -500,10 +597,16 @@ def _run(
         band_idx,
         description=f"pb_mosaic {__version__} pushbroom mosaic of {flight.name}",
     )
-    sink.finish()
-    preview = stretch_to_png(sink.thumb, png)
-    report["preview"] = preview
-    write_display_rgb(tif, display_tif, preview["stretch_dn"])
+    seam = sink.finish()
+    try:
+        preview = stretch_to_png(sink.thumb, png)
+        preview["seam_feather_m"] = proc().feather_m
+        report["preview"] = preview
+        # 显示图用接缝过渡后的 RGB；原始 DN 的 rgb.tif 与立方体一样保持硬切
+        write_display_rgb(seam or tif, display_tif, preview["stretch_dn"])
+    finally:
+        if seam is not None:
+            seam.unlink(missing_ok=True)
     footprints = prod / f"{stem}_footprints.geojson"
     write_footprints(footprints, traj, geoms, geo.offsets, stats.strip_pixels)
     strips_out = []
@@ -518,8 +621,8 @@ def _run(
         _product(spe, output_dir, "cube", "成果立方体（ENVI BIL，原始 DN）"),
         _product(hdr_path, output_dir, "header", "成果头文件"),
         _product(tif, output_dir, "rgb", "RGB GeoTIFF（原始 DN）"),
-        _product(display_tif, output_dir, "rgb_display", "RGB GeoTIFF（显示拉伸）"),
-        _product(png, output_dir, "preview", "预览图"),
+        _product(display_tif, output_dir, "rgb_display", "RGB GeoTIFF（显示拉伸，接缝亮度过渡）"),
+        _product(png, output_dir, "preview", "预览图（接缝亮度过渡）"),
         _product(footprints, output_dir, "footprints", "航带足迹"),
     ]
     report["products"] = products

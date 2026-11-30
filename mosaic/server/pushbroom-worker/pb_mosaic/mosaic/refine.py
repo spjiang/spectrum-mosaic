@@ -24,9 +24,15 @@ from typing import Callable
 
 import numpy as np
 
-from pb_mosaic.geom.footprint import StripGeometry
+from pb_mosaic.geom.footprint import StripGeometry, overlapping_pairs
 from pb_mosaic.geom.grid import grid_from_bounds
-from pb_mosaic.mosaic.align import MAX_PAIR_PIXELS, SEAM_HALF_WIDTH_M, BandReader, _intersect, ncc_search, sample_strip
+from pb_mosaic.mosaic.align import (
+    MAX_PAIR_PIXELS,
+    BandReader,
+    _intersect,
+    ncc_search,
+    sample_strip,
+)
 from pb_mosaic.mosaic.merge import Cancelled
 
 log = logging.getLogger("pb_mosaic.refine")
@@ -212,9 +218,12 @@ def _mark_seams(tiles: list[Tile], others: list[StripGeometry]) -> None:
     for g in others:
         _, s, ok = g.invert(x, y)
         nearest = np.minimum(nearest, np.where(ok, np.abs(g.cross_m(s)), np.inf))
+    from pb_mosaic.process_params import proc
+
+    half = proc().seam_half_width_m
     for k, t in enumerate(tiles):
         da, db = abs(t.da), abs(t.db)
-        t.seam = abs(da - db) <= 2 * SEAM_HALF_WIDTH_M and min(da, db) < nearest[k]
+        t.seam = abs(da - db) <= 2 * half and min(da, db) < nearest[k]
 
 
 def _components(ids: list[int], links: set[tuple[int, int]]) -> list[list[int]]:
@@ -267,18 +276,21 @@ def _solve(
         for g in groups:
             row[[3 * ix[s] + 2 for s in g]] += 1.0 / len(g)
         gauge.append(row)
-    G = np.array(gauge) * GAUGE_WEIGHT
+    from pb_mosaic.process_params import proc
+
+    limits = proc()
+    G = np.array(gauge) * limits.gauge_weight
     w0 = np.array([t.ncc**2 for t in tiles])
     keep = np.ones(len(tiles), dtype=bool)
     w = w0.copy()
     x = np.zeros(n)
-    for it in range(IRLS_ROUNDS + 1):
+    for it in range(int(limits.irls_rounds) + 1):
         sw = np.repeat(np.sqrt(w * keep), 2)
         M = np.vstack([A * sw[:, None], prior, G])
         b = np.concatenate([y * sw, np.zeros(n + G.shape[0])])
         x = np.linalg.lstsq(M, b, rcond=None)[0]
         e = np.hypot(*(A @ x - y).reshape(-1, 2).T)
-        if it == IRLS_ROUNDS - 1:
+        if it == int(limits.irls_rounds) - 1:
             keep = e <= params.outlier_m
         w = w0 * np.minimum(1.0, params.huber_m / np.maximum(e, 1e-9))
     return {s: x[3 * ix[s] : 3 * ix[s] + 3] for s in ids}, e, ~keep
@@ -315,8 +327,9 @@ def refine_strips(
             planes[g.strip.index] = np.asarray(read_band(g.strip.line_start, g.strip.line_end), dtype=np.float32)
         return planes[g.strip.index]
 
-    bounds = [g.bounds() for g in geoms]
-    todo = [(i, j) for i in range(len(geoms)) for j in range(i + 1, len(geoms)) if _intersect(bounds[i], bounds[j])]
+    from pb_mosaic.process_params import proc
+
+    todo = overlapping_pairs(geoms, proc().min_overlap_m2)
     headings = {g.strip.index: (float(np.median(g.hx)), float(np.median(g.hy))) for g in geoms}
     cur = list(geoms)
     total = {s: np.zeros(3) for s in ids}
@@ -358,7 +371,7 @@ def refine_strips(
     problem = ""
     if result.after_m is None or len(last) < len(first) // 2:
         problem = "修正后可用的纹理块太少"
-    elif result.after_m >= result.before_m and result.after_m > ALREADY_ALIGNED_PX * params.gsd_m:
+    elif result.after_m >= result.before_m and result.after_m > proc().already_aligned_px * params.gsd_m:
         problem = f"修正后错位没有变小（{result.before_m:.2f} → {result.after_m:.2f} m）"
     elif shear > params.max_shear_deg:
         problem = f"剪切 {shear:.1f}° 超出 {params.max_shear_deg:.0f}°"

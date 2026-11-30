@@ -98,7 +98,13 @@ export function formatBandList(bands?: number[]): string {
 }
 
 /** worker 内置的安装参数，没有对应配置时使用 */
-export const BUILTIN_MOUNT = { along_offset_m: 1.7, boresight_px: -19 };
+export const BUILTIN_MOUNT = { along_offset_m: 1.7, boresight_px: -19, sample_sign: -1 };
+
+/** 像元序号相对航迹的方向。+1 向右，-1 向左。 */
+export function sampleSign(value?: number | null): string {
+  if (value == null || !Number.isFinite(value)) return "—";
+  return value > 0 ? "向右（+1）" : "向左（-1）";
+}
 
 export const MOUNT_SOURCE: Record<PushbroomMountSource, string> = {
   manual: "手动",
@@ -131,6 +137,10 @@ export function mountName(m: PushbroomMountRef): string {
 }
 
 /** 任务提交时抄下的安装配置，带数值 */
+export function jobSchemeName(p: PushbroomParams | undefined): string {
+  return p?.process_scheme?.name || "全局参数";
+}
+
 export function jobMountText(p: PushbroomParams): string {
   const along = p.along_offset_m ?? BUILTIN_MOUNT.along_offset_m;
   const bore = p.boresight_px ?? BUILTIN_MOUNT.boresight_px;

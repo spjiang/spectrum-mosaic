@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Alert, Card, Typography, message } from "antd";
 import { api, type PushbroomFlightItem, type PushbroomJob, type PushbroomStatus } from "../../../api";
 import { useAuth } from "../../../auth";
@@ -131,6 +131,8 @@ export default function PushbroomWorkbenchPage() {
       <Card className="mosaic-panel" title="架次列表">
         <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
           点架次名称、单击表格行或「操作 → 任务列表」打开居中弹窗查看历次任务；提交拼图、改选配置等在操作菜单中。
+          <Link to="/pushbroom/guide"> 推扫拼图手册 </Link>
+          用图说明定位点、一行和安装参数。
         </Typography.Paragraph>
         <FlightList
           items={all}
@@ -142,6 +144,11 @@ export default function PushbroomWorkbenchPage() {
           onChecked={onChecked}
           onSubmitted={onSubmitted}
           onMountChanged={() => loadFlights(true).catch(() => undefined)}
+          onHidden={(item) => {
+            setExtra((cur) => cur.filter((e) => e.input_dir !== item.input_dir));
+            if (flightName === item.name) select({ flight: null, job: null });
+            loadFlights(true).catch(() => undefined);
+          }}
         />
       </Card>
 

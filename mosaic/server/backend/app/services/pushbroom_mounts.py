@@ -17,8 +17,8 @@ from app.services.audit import record_audit
 from app.services.pushbroom_calibration import assert_run_token, usable_combined
 
 CST = timezone(timedelta(hours=8))
-BUILTIN = {"along_offset_m": 1.7, "boresight_px": -19.0}
-_JOB_FORBIDDEN = ("along_offset_m", "boresight_px", "mount_profile")
+BUILTIN = {"along_offset_m": 1.7, "boresight_px": -19.0, "sample_sign": -1}
+_JOB_FORBIDDEN = ("along_offset_m", "boresight_px", "sample_sign", "mount_profile")
 
 
 @dataclass(frozen=True)
@@ -64,6 +64,7 @@ def mount_out(res: Resolved) -> dict[str, Any]:
         "source": res.source,
         "along_offset_m": row.along_offset_m,
         "boresight_px": row.boresight_px,
+        "sample_sign": int(getattr(row, "sample_sign", None) or -1),
     }
 
 
@@ -78,6 +79,7 @@ def apply_mount(params: dict[str, Any], res: Resolved) -> dict[str, Any]:
     row = res.profile
     out["along_offset_m"] = float(row.along_offset_m)
     out["boresight_px"] = float(row.boresight_px)
+    out["sample_sign"] = int(getattr(row, "sample_sign", None) or -1)
     out["mount_profile"] = {"id": str(row.id), "name": row.name, "source": res.source}
     return out
 
@@ -118,6 +120,7 @@ def profile_out(row: Any, matched: int, username: str | None) -> dict[str, Any]:
         "along_se_m": row.along_se_m,
         "boresight_px": row.boresight_px,
         "boresight_se_px": row.boresight_se_px,
+        "sample_sign": int(getattr(row, "sample_sign", None) or -1),
         "flights": list(row.flights or []),
         "created_by": username,
         "created_at": row.created_at.isoformat() if row.created_at else None,

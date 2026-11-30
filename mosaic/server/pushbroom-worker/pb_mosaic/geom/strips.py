@@ -7,7 +7,6 @@ from dataclasses import asdict, dataclass
 import numpy as np
 
 from pb_mosaic.geom.trajectory import Trajectory
-from pb_mosaic.ingest.flight import MAX_GPS_GAP_S
 
 
 @dataclass
@@ -24,6 +23,8 @@ class StripParams:
     steady_speed_ratio: float = 0.9
     # 再各裁掉几秒
     trim_s: float = 1.0
+    # 定位中断超过这么多秒，后面另算一条航带
+    max_gps_gap_s: float = 5.0
 
 
 @dataclass
@@ -58,7 +59,7 @@ def _segments(traj: Trajectory, p: StripParams) -> list[tuple[int, int]]:
     heading = traj.rec_heading_deg
     speed = traj.rec_speed
     moving = speed >= p.min_speed_ratio * float(np.median(speed))
-    gap_after = np.append(np.diff(traj.rec_t) > MAX_GPS_GAP_S, False)
+    gap_after = np.append(np.diff(traj.rec_t) > p.max_gps_gap_s, False)
     out: list[tuple[int, int]] = []
     n = heading.size
     k = 0
@@ -92,7 +93,11 @@ def _steady(traj: Trajectory, a: int, b: int, p: StripParams) -> tuple[int, int]
 
 
 def split_strips(traj: Trajectory, params: StripParams | None = None) -> list[Strip]:
-    p = params or StripParams()
+    if params is None:
+        from pb_mosaic.process_params import proc
+
+        params = proc().strip_params()
+    p = params
     strips: list[Strip] = []
     for a, b in _segments(traj, p):
         a, b = _steady(traj, a, b, p)

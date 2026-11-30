@@ -130,7 +130,7 @@ export default function AreasPage() {
 
   return (
     <Card
-      title="测区管理"
+      title="增量测区"
       extra={
         <Button type="primary" onClick={() => setCreating(true)}>
           新建测区

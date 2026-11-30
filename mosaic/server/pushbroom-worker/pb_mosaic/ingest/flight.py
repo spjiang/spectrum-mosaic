@@ -1,4 +1,8 @@
-"""一个架次：figspec.hdr / .spe / .gps 三件套的完整核对。"""
+"""一个架次的完整核对。
+
+光谱是同名的 .hdr + .spe，文件名不必是 figspec。
+定位优先同名 .gps，否则用 *_positionFused.csv。
+"""
 
 from __future__ import annotations
 
@@ -30,15 +34,12 @@ class Flight:
     hdr: EnviHeader
     gps: GpsTable
     line_rate_hz: float
+    spe_path: Path
     warnings: list[str] = field(default_factory=list)
 
     @property
     def name(self) -> str:
         return self.root.name
-
-    @property
-    def spe_path(self) -> Path:
-        return self.root / SPE_NAME
 
     def open_cube(self) -> np.memmap:
         return open_bil(self.spe_path, self.hdr)
@@ -94,9 +95,12 @@ def _check_gps(gps: GpsTable, hdr: EnviHeader, errors: list[str], warnings: list
         errors.append("定位里有 0,0 的无效坐标")
     if errors:
         return 0.0
-    gaps = dt > MAX_GPS_GAP_S
+    from pb_mosaic.process_params import proc
+
+    gap_s = proc().max_gps_gap_s
+    gaps = dt > gap_s
     if np.any(gaps):
-        warnings.append(f"定位有 {int(gaps.sum())} 处间隔超过 {MAX_GPS_GAP_S:g} 秒，这些时段的行不参与拼图")
+        warnings.append(f"定位有 {int(gaps.sum())} 处间隔超过 {gap_s:g} 秒，这些时段的行不参与拼图")
     rate = float(np.median(dl / dt))
     if not np.isfinite(rate) or rate <= 0:
         errors.append("无法从定位算出扫描行频")
@@ -108,34 +112,101 @@ def _check_gps(gps: GpsTable, hdr: EnviHeader, errors: list[str], warnings: list
     return rate
 
 
+def _listed(root: Path) -> list[Path]:
+    try:
+        return sorted(
+            (p for p in root.iterdir() if p.is_file() and not p.name.startswith(".")),
+            key=lambda p: p.name,
+        )
+    except OSError:
+        return []
+
+
+def locate_flight_files(root: Path) -> tuple[Path | None, Path | None, Path | None, list[str]]:
+    """找出头文件、光谱和定位。返回 (hdr, spe, gps, errors)。"""
+    errors: list[str] = []
+    files = _listed(root)
+    hdrs = [p for p in files if p.suffix.lower() == ".hdr"]
+    classic = root / HDR_NAME
+    hdr: Path | None
+    if classic.is_file():
+        hdr = classic
+    elif len(hdrs) == 1:
+        hdr = hdrs[0]
+    elif not hdrs:
+        hdr = None
+        errors.append("缺少头文件（*.hdr）")
+    else:
+        hdr = None
+        errors.append("找到多个头文件：" + "、".join(p.name for p in hdrs))
+    spe: Path | None = None
+    if hdr is not None:
+        candidate = hdr.with_suffix(".spe")
+        if candidate.is_file():
+            spe = candidate
+        else:
+            errors.append(f"缺少与 {hdr.name} 配套的 {candidate.name}")
+    gps = _locate_position(root, hdr, files, errors)
+    return hdr, spe, gps, errors
+
+
+def _locate_position(root: Path, hdr: Path | None, files: list[Path], errors: list[str]) -> Path | None:
+    if hdr is not None:
+        same = hdr.with_suffix(".gps")
+        if same.is_file():
+            return same
+    classic = root / GPS_NAME
+    if classic.is_file():
+        return classic
+    gps_files = [p for p in files if p.suffix.lower() == ".gps"]
+    if len(gps_files) > 1:
+        errors.append("找到多个定位文件：" + "、".join(p.name for p in gps_files))
+        return None
+    if len(gps_files) == 1:
+        return gps_files[0]
+    fused = [p for p in files if p.name.lower().endswith("positionfused.csv")]
+    if len(fused) == 1:
+        return fused[0]
+    if len(fused) > 1:
+        errors.append("找到多个定位文件：" + "、".join(p.name for p in fused))
+        return None
+    errors.append("缺少定位文件（*.gps 或 *_positionFused.csv）")
+    return None
+
+
 def check_flight(root: Path) -> Flight:
     root = Path(root)
     errors: list[str] = []
     warnings: list[str] = []
     if not root.is_dir():
         raise FlightError(["架次目录不存在"])
-    missing = [n for n in (HDR_NAME, SPE_NAME, GPS_NAME) if not (root / n).is_file()]
+    hdr_path, spe_path, gps_path, missing = locate_flight_files(root)
     if missing:
-        raise FlightError([f"缺少文件：{', '.join(missing)}"])
+        raise FlightError(missing)
+    assert hdr_path is not None and spe_path is not None and gps_path is not None
     hdr: EnviHeader | None = None
     gps: GpsTable | None = None
     try:
-        hdr = read_header(root / HDR_NAME)
+        hdr = read_header(hdr_path)
     except (EnviError, OSError) as exc:
-        errors.append(f"{HDR_NAME} 无效：{exc}")
+        errors.append(f"{hdr_path.name} 无效：{exc}")
     try:
-        gps = read_gps(root / GPS_NAME)
+        gps = read_gps(gps_path)
     except (GpsError, OSError) as exc:
-        errors.append(f"{GPS_NAME} 无效：{exc}")
+        errors.append(f"{gps_path.name} 无效：{exc}")
     if hdr is not None:
-        actual = (root / SPE_NAME).stat().st_size
+        actual = spe_path.stat().st_size
         if actual != hdr.expected_bytes:
-            errors.append(f"{SPE_NAME} 大小 {actual} 字节，按头文件应为 {hdr.expected_bytes} 字节")
+            errors.append(f"{spe_path.name} 大小 {actual} 字节，按头文件应为 {hdr.expected_bytes} 字节")
         if not hdr.wavelengths:
             warnings.append("头文件没有 wavelength，成果里不带波长")
+    if gps is not None and gps.dropped_lines:
+        warnings.append(f"定位有 {gps.dropped_lines} 条行号重复，已保留每个行号的第一条")
+    if gps is not None and gps.lat_was_radians:
+        warnings.append("定位经纬度是弧度，已换算成度")
     if errors or hdr is None or gps is None:
         raise FlightError(errors)
     rate = _check_gps(gps, hdr, errors, warnings)
     if errors:
         raise FlightError(errors)
-    return Flight(root=root, hdr=hdr, gps=gps, line_rate_hz=rate, warnings=warnings)
+    return Flight(root=root, hdr=hdr, gps=gps, line_rate_hz=rate, spe_path=spe_path, warnings=warnings)

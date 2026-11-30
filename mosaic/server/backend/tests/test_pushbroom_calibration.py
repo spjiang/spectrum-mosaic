@@ -133,7 +133,13 @@ def test_expired_token_is_rejected():
 
 def test_usable_combined_rounds_and_lists_usable_flights():
     values, names = cal.usable_combined(USABLE)
-    assert values == {"along_offset_m": 1.78, "boresight_px": -49.8, "along_se_m": 0.11, "boresight_se_px": 2.9}
+    assert values == {
+        "along_offset_m": 1.78,
+        "boresight_px": -49.8,
+        "along_se_m": 0.11,
+        "boresight_se_px": 2.9,
+        "sample_sign": -1,
+    }
     assert names == ["FigSpec_A"]
     with pytest.raises(HTTPException):
         cal.usable_combined({"flights": [], "combined": {"usable": False}})

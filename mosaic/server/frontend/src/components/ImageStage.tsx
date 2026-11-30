@@ -354,11 +354,15 @@ export function ImageInspectModal({
       title={title}
       footer={null}
       onCancel={onClose}
-      width="calc(100vw - 32px)"
-      centered
+      width="calc(100vw - 16px)"
+      centered={false}
       destroyOnClose
       className="image-inspect-modal"
-      styles={{ body: { paddingTop: 12 } }}
+      wrapClassName="image-inspect-modal-wrap"
+      styles={{
+        content: { display: "flex", flexDirection: "column", maxHeight: "calc(100vh - 16px)" },
+        body: { flex: 1, minHeight: 0, overflow: "hidden", padding: "12px 16px 16px", display: "flex", flexDirection: "column" },
+      }}
       modalRender={(node) => (
         <div
           onClick={(event) => event.stopPropagation()}
@@ -368,14 +372,16 @@ export function ImageInspectModal({
         </div>
       )}
     >
-      <ImageStage
-        image={image}
-        note={note}
-        resetKey={src || ""}
-        alt={title}
-        overviewAlt={title}
-        emptyText={emptyText}
-      />
+      <div className="image-inspect-modal-body">
+        <ImageStage
+          image={image}
+          note={note}
+          resetKey={src || ""}
+          alt={title}
+          overviewAlt={title}
+          emptyText={emptyText}
+        />
+      </div>
     </Modal>
   );
 }

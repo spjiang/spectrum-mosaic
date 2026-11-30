@@ -137,7 +137,7 @@ export default function IncrementalPage() {
 
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
-      <Button onClick={() => nav("/incremental")}>返回测区管理</Button>
+      <Button onClick={() => nav("/incremental")}>返回增量测区</Button>
       <Card title={current.name}>
         <Space direction="vertical" size={16} style={{ width: "100%" }}>
           {current.busy && (

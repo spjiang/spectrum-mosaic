@@ -83,6 +83,33 @@ def test_gps_parses() -> None:
     g = parse_gps_text(GPS)
     assert list(g.lines) == [119, 203]
     assert g.time_s[1] - g.time_s[0] == pytest.approx(2.0)
+    assert g.lat_was_radians is False
+
+
+def test_position_fused_radians_and_duplicate_lines() -> None:
+    text = (
+        "Lines,Longitude,Latitude,Altitude,VisibleSatelliteNumber,SysUnixTime,SysMicroseconds\n"
+        "1,1.57529127,0.77683948,700,32,1794301933,0\n"
+        "1,1.57529128,0.77683949,700,32,1794301933,1000\n"
+        "4,1.57530000,0.77685000,701,32,1794301936,0\n"
+    )
+    g = parse_gps_text(text)
+    assert list(g.lines) == [1, 4]
+    assert g.dropped_lines == 1
+    assert g.lat_was_radians is True
+    assert g.lat[0] == pytest.approx(0.77683948 * 180 / np.pi)
+    assert g.lon[0] == pytest.approx(1.57529127 * 180 / np.pi)
+
+
+def test_sys_time_degree_coordinates_stay_degrees() -> None:
+    text = (
+        "Lines,Latitude,Longitude,Altitude,SysUnixTime,SysMicroseconds\n"
+        "1,35.13,113.76,100,1794301933,0\n"
+        "2,35.14,113.77,101,1794301934,0\n"
+    )
+    g = parse_gps_text(text)
+    assert g.lat_was_radians is False
+    assert g.lat[0] == pytest.approx(35.13)
 
 
 @pytest.mark.parametrize(
@@ -119,8 +146,17 @@ def _copy(src: Path, dst: Path) -> Path:
 def test_check_flight_missing_file(synth_flight, tmp_path: Path) -> None:
     d = _copy(synth_flight.root, tmp_path / "f")
     (d / "figspec.gps").unlink()
-    with pytest.raises(FlightError, match="figspec.gps"):
+    with pytest.raises(FlightError, match="定位文件"):
         check_flight(d)
+
+
+def test_check_flight_custom_names(synth_flight, tmp_path: Path) -> None:
+    d = _copy(synth_flight.root, tmp_path / "f")
+    (d / "figspec.hdr").rename(d / "ACME.hdr")
+    (d / "figspec.spe").rename(d / "ACME.spe")
+    (d / "figspec.gps").rename(d / "ACME.gps")
+    flight = check_flight(d)
+    assert flight.spe_path.name == "ACME.spe"
 
 
 def test_check_flight_truncated_cube(synth_flight, tmp_path: Path) -> None:

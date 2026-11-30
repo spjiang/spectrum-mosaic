@@ -10,8 +10,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from synth import SynthFlight, write_flight  # noqa: E402
 
-# 真实飞行数据（不进镜像、不进 CI），缺失时 realdata 用例跳过
-REAL_DATA = Path(os.environ.get("PB_REAL_DATA", Path(__file__).resolve().parents[4] / "docs/需求/无人机数据"))
+# 真实飞行数据（不进镜像、不进 CI），缺失时 realdata 用例跳过。
+# 容器里测试目录只有 /app/tests，没有仓库根，缺省路径要能算出来。
+_here = Path(__file__).resolve()
+_fallback = _here.parents[4] / "docs/需求/无人机数据" if len(_here.parents) > 4 else Path("/data/input/pushbroom")
+REAL_DATA = Path(os.environ.get("PB_REAL_DATA", str(_fallback)))
 
 
 @pytest.fixture(autouse=True)

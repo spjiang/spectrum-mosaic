@@ -104,7 +104,7 @@ export default function JobMain({
   onChanged: () => void;
 }) {
   if (!job) {
-    return <Empty description="这个架次还没跑过。点右上角「提交拼图」开始。" />;
+    return <Empty description="这个架次还没有处理任务。点右上角「提交拼图」开始。" />;
   }
   const warning = job.calibration_warning ? (
     <Alert

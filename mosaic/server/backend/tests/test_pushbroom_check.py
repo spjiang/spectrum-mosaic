@@ -87,7 +87,29 @@ def test_missing_file_is_reported(tmp_path):
     d = _flight(tmp_path)
     (d / "figspec.gps").unlink()
     res = quick_check(d)
-    assert res.errors == ["缺少文件：figspec.gps"]
+    assert res.errors == ["缺少定位文件（*.gps 或 *_positionFused.csv）"]
+
+
+def test_custom_stem_and_position_fused(tmp_path):
+    d = tmp_path / "FS261110_171213"
+    d.mkdir()
+    (d / "FS261110171213.hdr").write_text(_hdr())
+    (d / "FS261110171213.spe").write_bytes(b"\0" * (4 * 3 * 2 * 2))
+    (d / "FS261110171213.hp").write_text("FrameId,Milliseconds,SysUnixTime,SysMicroseconds\n1,1,100,0\n")
+    (d / "FS261110171213_positionFused.csv").write_text(
+        "Lines,Longitude,Latitude,Altitude,SysUnixTime,SysMicroseconds\n"
+        "1,1.57529,0.77684,700,1794301933,0\n"
+        "1,1.57530,0.77685,700,1794301933,1000\n"
+        "3,1.57531,0.77686,701,1794301935,0\n"
+    )
+    res = quick_check(d)
+    assert res.ok, res.errors
+    assert res.flight["samples"] == 4
+    assert res.flight["gps_records"] == 3
+    assert res.flight["started_at"] == "2026-11-10T09:12:13+00:00"
+    assert any("弧度" in w for w in res.warnings)
+    assert any("行号重复" in w for w in res.warnings)
+    assert [p.name for p in find_flights(tmp_path)] == ["FS261110_171213"]
 
 
 def test_unsupported_layout_is_rejected(tmp_path):

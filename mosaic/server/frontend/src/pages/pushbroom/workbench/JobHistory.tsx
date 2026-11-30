@@ -3,7 +3,7 @@ import type { ColumnsType } from "antd/es/table";
 import type { PushbroomJob } from "../../../api";
 import { formatNo } from "../../../ids";
 import { formatJobDateTime } from "../../../jobTime";
-import { PB_STATUS, formatDuration, jobElapsedSeconds, jobMountName } from "../labels";
+import { PB_STATUS, formatDuration, jobElapsedSeconds, jobMountName, jobSchemeName } from "../labels";
 import { mountsTablePagination } from "../mounts/listTools";
 import PushbroomJobRowMenu from "./PushbroomJobRowMenu";
 
@@ -49,6 +49,11 @@ export default function JobHistory({
       title: "安装配置",
       ellipsis: true,
       render: (_: unknown, job) => jobMountName(job.params),
+    },
+    {
+      title: "任务方案",
+      ellipsis: true,
+      render: (_: unknown, job) => jobSchemeName(job.params),
     },
     {
       title: "操作",

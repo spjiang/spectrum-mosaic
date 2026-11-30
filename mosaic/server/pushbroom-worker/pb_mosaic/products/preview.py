@@ -43,24 +43,29 @@ def rgb_positions(hdr: EnviHeader, band_idx: np.ndarray | None) -> list[int]:
 
 
 class RgbSink:
-    """接 write_mosaic 的 on_block：GeoTIFF 按行窗口写，PNG 用的缩略图同时抽样攒起来。"""
+    """接 write_mosaic 的 on_block：原始 DN 的 RGB 按行窗口写，预览缩略图同时抽样。
 
-    def __init__(self, tif_path: Path, grid: OutputGrid, positions: list[int]) -> None:
+    feather 为真时再写一份接缝做过亮度过渡的临时 RGB，给显示图用，用完由调用方删除。
+    缩略图取过渡后的亮度，和页面预览一致。
+    """
+
+    def __init__(self, tif_path: Path, grid: OutputGrid, *, feather: bool = False) -> None:
         import rasterio
         from rasterio.transform import from_origin
 
         self.grid = grid
-        self.positions = positions
         self.tif_path = tif_path
         self.tmp_path = tif_path.with_name(tif_path.name + ".part")
-        self.step = max(1, math.ceil(max(grid.width, grid.height) / PREVIEW_MAX_PX))
+        self.seam_path = tif_path.with_name(tif_path.stem + "_seam.tif") if feather else None
+        self.seam_tmp = self.seam_path.with_name(self.seam_path.name + ".part") if self.seam_path else None
+        from pb_mosaic.process_params import proc
+
+        self.step = max(1, math.ceil(max(grid.width, grid.height) / int(proc().preview_max_px)))
         self.thumb = np.zeros(
             (math.ceil(grid.height / self.step), math.ceil(grid.width / self.step), 3), dtype=np.uint16
         )
         big = grid.width * grid.height * 6 > 3_500_000_000
-        self.ds = rasterio.open(
-            self.tmp_path,
-            "w",
+        profile = dict(
             driver="GTiff",
             width=grid.width,
             height=grid.height,
@@ -76,19 +81,26 @@ class RgbSink:
             photometric="RGB",
             BIGTIFF="YES" if big else "IF_SAFER",
         )
+        self.ds = rasterio.open(self.tmp_path, "w", **profile)
+        self.seam = rasterio.open(self.seam_tmp, "w", **profile) if self.seam_tmp else None
 
-    def __call__(self, r0: int, r1: int, block: np.ndarray) -> None:
+    def __call__(self, r0: int, r1: int, rgb: np.ndarray, shown: np.ndarray | None = None) -> None:
         from rasterio.windows import Window
 
-        rgb = block[:, self.positions, :]  # (行, 3, 列)
-        self.ds.write(np.transpose(rgb, (1, 0, 2)), window=Window(0, r0, self.grid.width, r1 - r0))
+        # rgb、shown：(行, 3, 列)。shown 缺省时预览与原始 DN 相同。
+        shown = rgb if shown is None else shown
+        window = Window(0, r0, self.grid.width, r1 - r0)
+        self.ds.write(np.transpose(rgb, (1, 0, 2)), window=window)
+        if self.seam is not None:
+            self.seam.write(np.transpose(shown, (1, 0, 2)), window=window)
         first = (-r0) % self.step
         rows = np.arange(r0 + first, r1, self.step)
         if rows.size:
-            sub = rgb[rows - r0][:, :, :: self.step]  # (n, 3, 列/step)
+            sub = shown[rows - r0][:, :, :: self.step]
             self.thumb[rows // self.step] = np.transpose(sub, (0, 2, 1))
 
-    def finish(self) -> None:
+    def finish(self) -> Path | None:
+        """关闭文件并替换成正式名。返回接缝过渡临时 RGB 的路径；没有则返回空。"""
         from rasterio.enums import Resampling
 
         levels = [lv for lv in OVERVIEW_LEVELS if max(self.grid.width, self.grid.height) / lv >= 256]
@@ -97,20 +109,34 @@ class RgbSink:
             self.ds.update_tags(ns="rio_overview", resampling="nearest")
         self.ds.close()
         self.tmp_path.replace(self.tif_path)
+        if self.seam is None or self.seam_tmp is None or self.seam_path is None:
+            return None
+        self.seam.close()
+        self.seam_tmp.replace(self.seam_path)
+        return self.seam_path
 
     def abort(self) -> None:
         try:
             self.ds.close()
+            if self.seam is not None:
+                self.seam.close()
         finally:
             self.tmp_path.unlink(missing_ok=True)
+            if self.seam_tmp is not None:
+                self.seam_tmp.unlink(missing_ok=True)
+            if self.seam_path is not None:
+                self.seam_path.unlink(missing_ok=True)
 
 
 def stretch_limits(samples: np.ndarray, valid: np.ndarray) -> list[list[float]]:
     """每个通道在有效像元上取百分位上下限。samples 末维是通道。"""
+    from pb_mosaic.process_params import proc
+
+    percent = (proc().stretch_lo, proc().stretch_hi)
     ranges: list[list[float]] = []
     for c in range(samples.shape[-1]):
         if valid.any():
-            lo, hi = np.percentile(samples[..., c][valid].astype(np.float64), STRETCH_PERCENT)
+            lo, hi = np.percentile(samples[..., c][valid].astype(np.float64), percent)
         else:
             lo, hi = 0.0, 1.0
         hi = max(float(hi), float(lo) + 1.0)
@@ -133,11 +159,15 @@ def apply_stretch(
 
 def stretch_rgb(rgb: np.ndarray, valid: np.ndarray, ranges: list[list[float]] | None = None) -> tuple[np.ndarray, list[list[float]]]:
     """HWC uint16/float → HWC uint8。ranges 为 None 时按 valid 重算。"""
+    from pb_mosaic.process_params import proc
+
+    limits = proc()
     if ranges is None:
         ranges = stretch_limits(rgb, valid)
     out = np.zeros(rgb.shape[:2] + (3,), dtype=np.uint8)
+    gains = (limits.gain_r, limits.gain_g, limits.gain_b)
     for c, (lo, hi) in enumerate(ranges):
-        out[:, :, c] = apply_stretch(rgb[:, :, c], lo, hi, gain=DISPLAY_CHANNEL_GAIN[c])
+        out[:, :, c] = apply_stretch(rgb[:, :, c], lo, hi, gamma=limits.stretch_gamma, gain=gains[c])
     out[~valid] = 0
     return out, ranges
 
@@ -146,6 +176,9 @@ def stretch_to_png(thumb: np.ndarray, png_path: Path) -> dict:
     """缩略图写成 RGBA PNG。返回拉伸参数，供显示用 GeoTIFF 共用。"""
     from PIL import Image
 
+    from pb_mosaic.process_params import proc
+
+    limits = proc()
     valid = np.any(thumb != NODATA, axis=2)
     rgb, ranges = stretch_rgb(thumb, valid)
     out = np.zeros(thumb.shape[:2] + (4,), dtype=np.uint8)
@@ -156,9 +189,9 @@ def stretch_to_png(thumb: np.ndarray, png_path: Path) -> dict:
     tmp.replace(png_path)
     return {
         "stretch_dn": ranges,
-        "stretch_percent": list(STRETCH_PERCENT),
-        "stretch_gamma": STRETCH_GAMMA,
-        "stretch_gain": list(DISPLAY_CHANNEL_GAIN),
+        "stretch_percent": [limits.stretch_lo, limits.stretch_hi],
+        "stretch_gamma": limits.stretch_gamma,
+        "stretch_gain": [limits.gain_r, limits.gain_g, limits.gain_b],
         "width": int(out.shape[1]),
         "height": int(out.shape[0]),
     }
@@ -187,12 +220,15 @@ def write_display_rgb(src_tif: Path, dst_tif: Path, ranges: list[list[float]]) -
             if levels:
                 dst.build_overviews(levels, Resampling.average)
                 dst.update_tags(ns="rio_overview", resampling="average")
+            from pb_mosaic.process_params import proc
+
+            limits = proc()
             dst.update_tags(
-                stretch_percent=f"{STRETCH_PERCENT[0]},{STRETCH_PERCENT[1]}",
-                stretch_gamma=str(STRETCH_GAMMA),
-                stretch_gain=",".join(str(g) for g in DISPLAY_CHANNEL_GAIN),
+                stretch_percent=f"{limits.stretch_lo},{limits.stretch_hi}",
+                stretch_gamma=str(limits.stretch_gamma),
+                stretch_gain=",".join(str(g) for g in (limits.gain_r, limits.gain_g, limits.gain_b)),
                 stretch_dn=";".join(f"{lo:.3f},{hi:.3f}" for lo, hi in ranges),
                 purpose="display",
             )
     tmp.replace(dst_tif)
-    return {"path": str(dst_tif), "stretch_dn": ranges, "stretch_gamma": STRETCH_GAMMA}
+    return {"path": str(dst_tif), "stretch_dn": ranges, "stretch_gamma": proc().stretch_gamma}

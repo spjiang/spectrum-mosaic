@@ -12,6 +12,8 @@ import FlightRowMenu from "./FlightRowMenu";
 
 type Filter = "all" | "active" | "never" | "bad";
 
+const DEFAULT_FLIGHT_PATH = "/data/input/pushbroom/FigSpec_xxx";
+
 function isActive(item: PushbroomFlightItem) {
   return Boolean(item.latest_job && PB_ACTIVE.includes(item.latest_job.status));
 }
@@ -57,6 +59,7 @@ export default function FlightList({
   onChecked,
   onSubmitted,
   onMountChanged,
+  onHidden,
 }: {
   items: PushbroomFlightItem[];
   selected: string | null;
@@ -67,11 +70,12 @@ export default function FlightList({
   onChecked: (item: PushbroomFlightItem) => void;
   onSubmitted: (job: PushbroomJob) => void;
   onMountChanged: () => void;
+  onHidden: (item: PushbroomFlightItem) => void;
 }) {
   const [filter, setFilter] = useState<Filter>("all");
   const [keyword, setKeyword] = useState("");
   const [addOpen, setAddOpen] = useState(false);
-  const [manualPath, setManualPath] = useState("");
+  const [manualPath, setManualPath] = useState(DEFAULT_FLIGHT_PATH);
   const [manualError, setManualError] = useState<string[]>([]);
   const [checking, setChecking] = useState(false);
 
@@ -152,7 +156,7 @@ export default function FlightList({
       render: (_: unknown, item) => (item.ok ? <MountTag mount={item.mount} /> : "—"),
     },
     {
-      title: "跑过",
+      title: "任务数",
       align: "center",
       onCell: () => ({ style: { whiteSpace: "nowrap" } }),
       render: (_: unknown, item) => (item.ok ? item.job_count : "—"),
@@ -170,7 +174,7 @@ export default function FlightList({
           );
         }
         const latest = item.latest_job;
-        if (!latest) return <Typography.Text type="secondary">未跑过</Typography.Text>;
+        if (!latest) return <Typography.Text type="secondary">未提交</Typography.Text>;
         const s = PB_STATUS[latest.status];
         return <Tag color={s.color}>{s.text}</Tag>;
       },
@@ -195,6 +199,7 @@ export default function FlightList({
           onOpenFlight={() => item.ok && onSelect(item.name)}
           onSubmitted={onSubmitted}
           onMountChanged={onMountChanged}
+          onHidden={() => onHidden(item)}
         />
       ),
     },
@@ -218,7 +223,7 @@ export default function FlightList({
           options={[
             { value: "all", label: `全部 ${counts.all}` },
             { value: "active", label: `运行中 ${counts.active}` },
-            { value: "never", label: `未跑过 ${counts.never}` },
+            { value: "never", label: `未提交 ${counts.never}` },
             { value: "bad", label: `不可用 ${counts.bad}` },
           ]}
         />
@@ -226,12 +231,21 @@ export default function FlightList({
           刷新
         </Button>
         <span style={{ flex: 1, minWidth: 8 }} />
-        <Button type="primary" icon={<PlusOutlined />} onClick={() => setAddOpen(true)}>
+        <Button
+          type="primary"
+          icon={<PlusOutlined />}
+          onClick={() => {
+            setManualPath(DEFAULT_FLIGHT_PATH);
+            setManualError([]);
+            setAddOpen(true);
+          }}
+        >
           新增架次
         </Button>
       </Flex>
       <Modal
         title="新增架次"
+        width={640}
         open={addOpen}
         destroyOnClose
         confirmLoading={checking}
@@ -246,14 +260,29 @@ export default function FlightList({
           setManualError([]);
         }}
         afterOpenChange={(open) => {
-          if (!open) setManualPath("");
+          if (!open) setManualPath(DEFAULT_FLIGHT_PATH);
         }}
       >
-        <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
+        <Typography.Paragraph type="secondary" style={{ marginBottom: 8 }}>
           扫描列表里没有的架次，填写服务器上的目录路径；核对通过后会加入列表并打开。
         </Typography.Paragraph>
+        <div className="pb-add-format">
+          <div className="pb-add-format-title">文件格式</div>
+          <p>一次飞行一个目录，文件名不必是 figspec。</p>
+          <ul>
+            <li>
+              光谱：同名的 <code>.hdr</code> 与 <code>.spe</code>。头文件为 ENVI、BIL、uint16。
+            </li>
+            <li>
+              定位：同名的 <code>.gps</code>，或 <code>_positionFused.csv</code>。表中含行号、经纬度、高程和时间。
+            </li>
+          </ul>
+          <p>
+            逐行时间 <code>.hp</code>、白板和暗电流可留在目录中，核对不用。
+          </p>
+        </div>
         <Input
-          placeholder="/data/input/pushbroom/FigSpec_xxx"
+          placeholder={DEFAULT_FLIGHT_PATH}
           value={manualPath}
           onChange={(e) => setManualPath(e.target.value)}
           onPressEnter={() => checkManual()}

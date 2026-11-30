@@ -3,8 +3,8 @@
 整条平移和狭缝剪切只能表达「每条航带一个数」。GPS 沿航向漂移、或重复纹理让互相关
 对到旁边一垄时，接缝上会留下随位置变化的台阶。这里在重叠区提 SIFT 特征点，
 用描述子配对再做平移 RANSAC，沿航向每隔一段留一个平移，平滑后写回每行的地面位置。
-第一条航带保持在 GPS 上，后面的航带逐条贴过去。只使用相邻航带的接缝：
-隔一条的重叠里混着剪切，会把接缝上的平移带偏。特征太少，或错位又小、
+第一条航带保持在 GPS 上，后面的航带逐条贴过去。只使用中间没有别的航带的接缝：
+隔着另一条的重叠里混着剪切，会把接缝上的平移带偏。特征太少，或错位又小、
 沿航向也没有弯时，不改几何。
 """
 
@@ -16,9 +16,9 @@ from typing import Callable
 
 import numpy as np
 
-from pb_mosaic.geom.footprint import StripGeometry
+from pb_mosaic.geom.footprint import StripGeometry, seam_pairs
 from pb_mosaic.geom.grid import grid_from_bounds
-from pb_mosaic.mosaic.align import MAX_PAIR_PIXELS, BandReader, _intersect, sample_strip
+from pb_mosaic.mosaic.align import BandReader, _intersect, sample_strip
 from pb_mosaic.mosaic.merge import Cancelled
 
 log = logging.getLogger("pb_mosaic.tiepoints")
@@ -106,6 +106,9 @@ def match_translation(
     """
     import cv2
 
+    from pb_mosaic.process_params import proc
+
+    limits = proc()
     a = _to_u8(ref, ref_ok)
     b = _to_u8(tpl, tpl_ok)
     if a is None or b is None:
@@ -116,7 +119,7 @@ def match_translation(
     mask_b = tpl_ok.astype(np.uint8) * 255
     kpa, da = sift.detectAndCompute(a, mask_a)
     kpb, db = sift.detectAndCompute(b, mask_b)
-    if da is None or db is None or len(kpa) < MIN_INLIERS or len(kpb) < MIN_INLIERS:
+    if da is None or db is None or len(kpa) < limits.min_inliers or len(kpb) < limits.min_inliers:
         return None
     pairs = cv2.BFMatcher(cv2.NORM_L2).knnMatch(da, db, k=2)
     disp = []
@@ -124,15 +127,15 @@ def match_translation(
         if len(item) < 2:
             continue
         m, n = item
-        if m.distance >= RATIO * n.distance:
+        if m.distance >= limits.match_ratio * n.distance:
             continue
         pa, pb = kpa[m.queryIdx].pt, kpb[m.trainIdx].pt
         disp.append((pa[0] - pb[0], pa[1] - pb[1]))
-    if len(disp) < MIN_INLIERS:
+    if len(disp) < limits.min_inliers:
         return None
     shift = np.asarray(disp, dtype=np.float64)
-    keep = _ransac_translation(shift, INLIER_PX)
-    if int(keep.sum()) < MIN_INLIERS:
+    keep = _ransac_translation(shift, limits.inlier_px)
+    if int(keep.sum()) < limits.min_inliers:
         return None
     dcol, drow = np.median(shift[keep], axis=0)
     if float(np.hypot(dcol, drow)) > max_shift_px:
@@ -190,9 +193,12 @@ def _along(geom: StripGeometry) -> np.ndarray:
 
 
 def _knots(length: float) -> np.ndarray:
-    if length < KNOT_M:
+    from pb_mosaic.process_params import proc
+
+    knot = proc().knot_m
+    if length < knot:
         return np.array([0.0, max(length, 1.0)])
-    count = int(length // KNOT_M) + 1
+    count = int(length // knot) + 1
     return np.linspace(0.0, length, count)
 
 
@@ -218,6 +224,8 @@ def solve_bends(
     分到本来已经对准的航带上，接缝没了，画面却被拽歪。
     返回每条航带的逐行平移、剩余错位的中位、以及 90 分位。
     """
+    from pb_mosaic.process_params import proc
+
     ids = sorted({i for o in obs for i in (o.a, o.b)})
     ref = ids[0]
     along = {i: _along(geoms[i]) for i in ids}
@@ -258,11 +266,11 @@ def solve_bends(
                     A[r, comp * m + k - 1] = 1.0
                     A[r, comp * m + k] = -2.0
                     A[r, comp * m + k + 1] = 1.0
-                    w[r] = SMOOTH
+                    w[r] = proc().tie_smooth
                     r += 1
                 for k in range(m):
                     A[r, comp * m + k] = 1.0
-                    w[r] = RIDGE
+                    w[r] = proc().tie_ridge
                     r += 1
             sw = np.sqrt(np.maximum(w[:r], 1e-8))
             x, *_ = np.linalg.lstsq(A[:r] * sw[:, None], y[:r] * sw, rcond=None)
@@ -284,7 +292,7 @@ def solve_bends(
 
         ek, nk = solve(rows)
         resid = [residual(ek, nk, o) for o in rows]
-        kept = [o for o, e in zip(rows, resid) if e <= OUTLIER_M]
+        kept = [o for o, e in zip(rows, resid) if e <= proc().tie_outlier_m]
         if 3 <= len(kept) < len(rows):
             ek, nk = solve(kept)
             used = kept
@@ -368,14 +376,11 @@ def bend_strips(
             planes[g.strip.index] = np.asarray(read_band(g.strip.line_start, g.strip.line_end), dtype=np.float32)
         return planes[g.strip.index]
 
-    bounds = [g.bounds() for g in geoms]
-    # 隔一条航带的重叠跨过中间那条，平移里混着剪切。接缝台阶只在相邻航带上。
-    todo = [
-        (i, j)
-        for i in range(len(geoms))
-        for j in range(i + 1, len(geoms))
-        if abs(ids[i] - ids[j]) == 1 and _intersect(bounds[i], bounds[j])
-    ]
+    from pb_mosaic.process_params import proc
+
+    limits = proc()
+    # 隔一条航带的重叠跨过中间那条，平移里混着剪切。接缝台阶只在两条直接相接的航带上。
+    todo = seam_pairs(geoms, limits.min_overlap_m2)
     found: list[Obs] = []
     for k, (i, j) in enumerate(todo):
         if cancelled and cancelled():
@@ -385,14 +390,14 @@ def bend_strips(
         found.extend(_pair_obs(geoms[i], geoms[j], plane, epsg, params))
     result.observations = len(found)
     result.inliers = int(sum(o.inliers for o in found))
-    if len(found) < MIN_OBS:
+    if len(found) < limits.min_obs:
         result.note = f"特征点只有 {len(found)} 处可靠平移，未沿航向弯曲"
         return result
     sizes = [o.size for o in found]
     result.before_m = float(np.median(sizes))
     span = float(np.percentile(sizes, 90) - np.percentile(sizes, 10))
     bow = seam_bow_m(found)
-    if result.before_m < MIN_MEDIAN_M and span < MIN_SPAN_M and bow < MIN_BOW_M:
+    if result.before_m < limits.min_median_m and span < limits.min_span_m and bow < limits.min_bow_m:
         result.note = f"特征点看到的接缝错位中位 {result.before_m:.2f} m，不必再弯曲航带"
         return result
     solved, after, after_hi = solve_bends(found, by_id)
@@ -412,8 +417,8 @@ def bend_strips(
         move = np.hypot(east, north)
         span_m[s] = float(move.max() - move.min()) if move.size else 0.0
         max_move = max(max_move, float(move.max()) if move.size else 0.0)
-    if max_move > MAX_SHIFT_M:
-        result.note = f"特征点平移最大 {max_move:.1f} m，超出 {MAX_SHIFT_M:.0f} m，未采用"
+    if max_move > limits.tie_max_shift_m:
+        result.note = f"特征点平移最大 {max_move:.1f} m，超出 {limits.tie_max_shift_m:.0f} m，未采用"
         return result
     if max_move < 0.15:
         result.note = "特征点平移可以忽略，未改航带"
@@ -439,11 +444,14 @@ def _pair_obs(
     epsg: int,
     params: TieParams,
 ) -> list[Obs]:
+    from pb_mosaic.process_params import proc
+
+    limits = proc()
     box = _intersect(ga.bounds(), gb.bounds())
     if box is None:
         return []
     w, h = box[2] - box[0], box[3] - box[1]
-    gsd = max(params.gsd_m, float(np.sqrt(max(w * h, 1.0) / MAX_PAIR_PIXELS)))
+    gsd = max(params.gsd_m, float(np.sqrt(max(w * h, 1.0) / limits.max_pair_pixels)))
     grid = grid_from_bounds(epsg, box[0], box[1], box[2], box[3], gsd)
     ra = sample_strip(ga, grid, plane(ga), ga.strip.line_start)
     rb = sample_strip(gb, grid, plane(gb), gb.strip.line_start)
@@ -454,14 +462,14 @@ def _pair_obs(
     ua = _along(ga)
     ub = _along(gb)
     along = ua[np.clip(np.rint(ra.line[rows, cols]).astype(np.int64), 0, ga.n - 1)]
-    step = STATION_M
+    step = limits.station_m
     bin_id = np.floor(along / step).astype(np.int64)
     order = np.argsort(bin_id, kind="stable")
     bin_id = bin_id[order]
     starts = np.flatnonzero(np.r_[True, bin_id[1:] != bin_id[:-1]])
     ends = np.r_[starts[1:], bin_id.size]
-    max_px = max(8, int(round(MAX_SHIFT_M / gsd)))
-    cross_px = max(16, int(round(WINDOW_CROSS_M / gsd)))
+    max_px = max(8, int(round(limits.tie_max_shift_m / gsd)))
+    cross_px = max(16, int(round(limits.window_cross_m / gsd)))
     out: list[Obs] = []
     for s0, s1 in zip(starts, ends):
         if s1 - s0 < 16:

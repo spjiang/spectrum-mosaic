@@ -107,12 +107,27 @@ def _calibrate(args: argparse.Namespace) -> int:
         r["calibration"] = r["calibration"].as_dict()
         flights.append(r)
     best = combine(checks, names)
+    signs = [
+        int(item["sensor"]["sign"])
+        for item in flights
+        if isinstance(item.get("calibration"), dict)
+        and item["calibration"].get("usable")
+        and isinstance(item.get("sensor"), dict)
+        and item["sensor"].get("sign") in (1, -1)
+    ]
+    if best.get("usable") and len(set(signs)) > 1:
+        best["usable"] = False
+        best["note"] = "架次的像元方向不一致，不能并成一条安装配置"
+    elif best.get("usable") and len(set(signs)) == 1:
+        best["sample_sign"] = signs[0]
     out: dict = {"flights": flights, "combined": best}
     if best.get("usable"):
         out["env"] = [
             f"{ENV_KEYS['along_offset_m']}={best['along_offset_m']}",
             f"{ENV_KEYS['boresight_px']}={best['boresight_px']}",
         ]
+        if "sample_sign" in best:
+            out["env"].append(f"{ENV_KEYS['sample_sign']}={best['sample_sign']}")
     print(json.dumps(out, ensure_ascii=False, indent=1))
     return 0 if best.get("usable") else 1
 

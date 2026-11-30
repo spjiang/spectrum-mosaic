@@ -20,7 +20,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.models import PushbroomJob, PushbroomJobLog, User
+from app.models import PushbroomFlightHide, PushbroomJob, PushbroomJobLog, User
+from app.services.audit import record_audit
 from app.services.paths import prepare_job_dirs, stamp_run_output_dir, trial_dirs, validate_paths
 from app.services import pushbroom_mounts as mounts
 from app.services.pushbroom_check import FlightCheck, quick_check
@@ -129,17 +130,25 @@ def create_job(
     input_dir: str,
     title: str,
     params: dict[str, Any],
+    scheme_id: uuid.UUID | None = None,
 ) -> PushbroomJob:
     input_root, output_root = roots_for(user, settings, admin=admin)
     inp = assert_input_allowed(input_dir, input_root, settings)
     check = quick_check(inp)
     if not check.ok:
         raise HTTPException(400, {"message": "架次核对未通过", "check": check.as_dict()})
+    restore_flight(db, user, str(inp))
     total_bands = int(check.flight.get("bands") or 0)
     bad = [b for b in params.get("bands") or [] if b > total_bands]
     if bad:
         raise HTTPException(400, f"波段序号超出范围（共 {total_bands} 个波段）：{bad}")
     params = mounts.apply_mount(params, mounts.resolve_for(db, inp.name, check.flight.get("started_at")))
+    from app.services import pushbroom_schemes as schemes
+
+    values, chosen = schemes.resolve(db, scheme_id)
+    params["process"] = values
+    if chosen is not None:
+        params["process_scheme"] = chosen
     out = stamp_run_output_dir(str(Path(output_root) / inp.name))
     validate_paths(settings, str(inp), out)
     job = PushbroomJob(
@@ -161,6 +170,8 @@ def create_job(
     db.flush()
     for warn in check.warnings:
         append_log(db, job.id, warn, level="warning", commit=False)
+    scheme_name = (params.get("process_scheme") or {}).get("name")
+    append_log(db, job.id, f"处理方案：{scheme_name or '全局参数'}", commit=False)
     append_log(db, job.id, f"已提交：{inp}", commit=False)
     _write_control(job, cancel=False)
     return _commit_and_publish(db, mq, job, user.username)
@@ -268,6 +279,50 @@ def flight_item(check: dict[str, Any], mount: dict[str, Any], stats: dict[str, A
         },
         "preview_job_id": str(done.id) if done is not None and preview_png(done) is not None else None,
     }
+
+
+def hidden_input_dirs(db: Session) -> set[str]:
+    """已逻辑删除的架次目录。列表不再展示，磁盘数据不动。"""
+    return set(db.scalars(select(PushbroomFlightHide.input_dir)))
+
+
+def drop_hidden(db: Session, checks: list[FlightCheck]) -> list[FlightCheck]:
+    hidden = hidden_input_dirs(db)
+    if not hidden:
+        return checks
+    return [c for c in checks if str(Path(c.input_dir).resolve()) not in hidden]
+
+
+def hide_flight(db: Session, user: User, input_dir: str, input_root: str, settings: Settings) -> str:
+    """从列表隐藏这个架次。有排队或正在计算的任务时拒绝。"""
+    key = str(assert_input_allowed(input_dir, input_root, settings))
+    active = db.scalar(
+        select(func.count())
+        .select_from(PushbroomJob)
+        .where(PushbroomJob.input_dir == key, PushbroomJob.status.in_(ACTIVE))
+    )
+    if active:
+        raise HTTPException(409, "有任务正在计算或排队，请先取消")
+    row = db.get(PushbroomFlightHide, key)
+    now = _utcnow()
+    if row is None:
+        db.add(PushbroomFlightHide(input_dir=key, deleted_by=user.id, deleted_at=now))
+    else:
+        row.deleted_by = user.id
+        row.deleted_at = now
+    record_audit(db, user.id, "pushbroom.flight.hide", {"input_dir": key})
+    return key
+
+
+def restore_flight(db: Session, user: User, input_dir: str) -> bool:
+    """再次核对同一路径时恢复到列表。没有隐藏记录则不动。"""
+    key = str(Path(input_dir).expanduser().resolve())
+    row = db.get(PushbroomFlightHide, key)
+    if row is None:
+        return False
+    db.delete(row)
+    record_audit(db, user.id, "pushbroom.flight.restore", {"input_dir": key})
+    return True
 
 
 def flight_items(db: Session, checks: list[FlightCheck], *, owner_id: int | None) -> list[dict[str, Any]]:

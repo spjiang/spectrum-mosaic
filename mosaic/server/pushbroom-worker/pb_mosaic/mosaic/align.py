@@ -22,7 +22,7 @@ from typing import Callable
 
 import numpy as np
 
-from pb_mosaic.geom.footprint import StripGeometry
+from pb_mosaic.geom.footprint import StripGeometry, overlapping_pairs
 from pb_mosaic.geom.grid import OutputGrid, grid_from_bounds
 from pb_mosaic.mosaic.merge import Cancelled, strip_boxes
 
@@ -86,11 +86,15 @@ class PairShift:
 
     @property
     def seam(self) -> bool:
-        return self.seam_m2 >= MIN_SEAM_M2
+        from pb_mosaic.process_params import proc
+
+        return self.seam_m2 >= proc().min_seam_m2
 
     @property
     def weight(self) -> float:
-        return max(self.best.ncc, 1e-3) ** 2 * (1.0 if self.seam else NON_SEAM_WEIGHT)
+        from pb_mosaic.process_params import proc
+
+        return max(self.best.ncc, 1e-3) ** 2 * (1.0 if self.seam else proc().non_seam_weight)
 
     def as_dict(self) -> dict:
         c = self.best if self.candidates else Candidate(0.0, 0.0, -1.0)
@@ -193,7 +197,10 @@ def bandpass(x: np.ndarray, m: np.ndarray) -> np.ndarray:
     def blur(s: float) -> np.ndarray:
         return gaussian_filter(xf, s) / np.maximum(gaussian_filter(mf, s), 1e-6)
 
-    return np.where(m, blur(BAND_PASS_SIGMA_PX[0]) - blur(BAND_PASS_SIGMA_PX[1]), 0.0)
+    from pb_mosaic.process_params import proc
+
+    limits = proc()
+    return np.where(m, blur(limits.band_pass_sigma_lo) - blur(limits.band_pass_sigma_hi), 0.0)
 
 
 @dataclass(frozen=True)
@@ -318,7 +325,9 @@ def _select(pairs: list[PairShift], ids: list[int], params: AlignParams) -> dict
     for p in pairs:
         p.chosen, p.used = 0, bool(p.candidates) and not p.reason
     offsets = {sid: (0.0, 0.0) for sid in ids}
-    for _ in range(SELECT_ROUNDS):
+    from pb_mosaic.process_params import proc
+
+    for _ in range(int(proc().select_rounds)):
         if not any(p.used for p in pairs):
             break
         offsets = _solve(ids, pairs)
@@ -372,7 +381,10 @@ def _measure_pair(
 ) -> PairShift:
     pad = params.max_shift_m
     w, h = box[2] - box[0] + 2 * pad, box[3] - box[1] + 2 * pad
-    gsd = max(params.gsd_m, float(np.sqrt(w * h / MAX_PAIR_PIXELS)))
+    from pb_mosaic.process_params import proc
+
+    limits = proc()
+    gsd = max(params.gsd_m, float(np.sqrt(w * h / limits.max_pair_pixels)))
     grid = grid_from_bounds(epsg, box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad, gsd)
     imgs = []
     for g in (ga, gb):
@@ -392,16 +404,21 @@ def _measure_pair(
         if _intersect(g.bounds(), box) is not None:
             nearest_other = np.minimum(nearest_other, center_distance(g, grid))
     with np.errstate(invalid="ignore"):
-        seam = both & (np.abs(da - db) <= 2 * SEAM_HALF_WIDTH_M) & (np.minimum(da, db) < nearest_other)
+        seam = both & (np.abs(da - db) <= 2 * limits.seam_half_width_m) & (np.minimum(da, db) < nearest_other)
     p.seam_m2 = float(seam.sum()) * px_area
     tpl_ok = seam if p.seam else both
     max_px = max(2, int(round(params.max_shift_m / gsd)))
-    peaks, _ = ncc_search(a, ma, bb, tpl_ok, max_px, n_peaks=CANDIDATES)
+    peaks, _ = ncc_search(a, ma, bb, tpl_ok, max_px, n_peaks=int(limits.ncc_candidates))
     p.candidates = [Candidate(pk.dcol * gsd, -pk.drow * gsd, pk.ncc) for pk in peaks if pk.ncc >= params.min_ncc]
     if not p.candidates:
         top = peaks[0].ncc if peaks else -1.0
         p.reason = f"相关性 {top:.2f} 低于 {params.min_ncc}，或平移超出 {params.max_shift_m} m"
     return p
+
+
+def no_reliable_overlap(result: AlignResult, n_strips: int, enabled: bool) -> bool:
+    """多条航带却一条接缝都没配上。这时成果会整幅错开，不能当成功的拼图。"""
+    return bool(enabled and n_strips > 1 and not any(pair.used for pair in result.pairs))
 
 
 def align_strips(
@@ -422,11 +439,10 @@ def align_strips(
         return result
     bounds = [g.bounds() for g in geoms]
     todo = []
-    for i in range(len(geoms)):
-        for j in range(i + 1, len(geoms)):
-            box = _intersect(bounds[i], bounds[j])
-            if box is not None and (box[2] - box[0]) * (box[3] - box[1]) >= params.min_overlap_m2:
-                todo.append((i, j, box))
+    for i, j in overlapping_pairs(geoms, params.min_overlap_m2):
+        box = _intersect(bounds[i], bounds[j])
+        if box is not None:
+            todo.append((i, j, box))
     for k, (i, j, box) in enumerate(todo):
         if cancelled and cancelled():
             raise Cancelled()

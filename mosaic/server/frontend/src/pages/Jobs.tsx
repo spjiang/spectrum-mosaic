@@ -166,7 +166,7 @@ export default function JobsPage() {
     <>
       <Card
         className="mosaic-panel"
-        title="处理记录"
+        title="任务记录"
         extra={
           <Space wrap>
             <Button icon={<ReloadOutlined />} loading={loading} onClick={() => reload()}>

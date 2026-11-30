@@ -101,7 +101,7 @@ export default function ProfilesListPage() {
       className="mosaic-panel"
       title={
         <Space>
-          <span>处理方案</span>
+          <span>参数方案</span>
           <Typography.Text type="secondary" style={{ fontWeight: 400, fontSize: 13 }}>
             共 {rows.length} 套
           </Typography.Text>

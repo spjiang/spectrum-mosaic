@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { Button, Popover, Tooltip } from "antd";
-import { DownOutlined, FileSearchOutlined, FolderOpenOutlined, PlusOutlined, QuestionCircleOutlined, ToolOutlined } from "@ant-design/icons";
+import { Button, Modal, Popover, Tooltip, message } from "antd";
+import { DeleteOutlined, DownOutlined, FileSearchOutlined, FolderOpenOutlined, PlusOutlined, QuestionCircleOutlined, ToolOutlined } from "@ant-design/icons";
 import type { ReactNode } from "react";
-import type { PushbroomFlightItem, PushbroomJob } from "../../../api";
+import { api, type PushbroomFlightItem, type PushbroomJob } from "../../../api";
 import MountPickerModal from "../MountPickerModal";
 import FlightInfoModal from "./FlightInfoModal";
 import SubmitPushbroomModal from "./SubmitPushbroomModal";
@@ -26,12 +26,14 @@ export default function FlightRowMenu({
   onOpenFlight,
   onSubmitted,
   onMountChanged,
+  onHidden,
 }: {
   flight: PushbroomFlightItem;
   admin: boolean;
   onOpenFlight: () => void;
   onSubmitted: (job: PushbroomJob) => void;
   onMountChanged: () => void;
+  onHidden: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
@@ -76,6 +78,26 @@ export default function FlightRowMenu({
     },
   ];
 
+  function confirmHide() {
+    Modal.confirm({
+      title: `从列表移除 ${flight.name}？`,
+      content: "只从架次列表隐藏，磁盘上的原始数据和已有成果都保留。再次用「新增架次」核对同一路径会重新出现。有任务正在计算或排队时不能移除。",
+      okText: "移除",
+      okButtonProps: { danger: true },
+      cancelText: "返回",
+      onOk: async () => {
+        try {
+          await api.pushbroomHideFlight(flight.input_dir);
+          message.success("已从列表移除");
+          onHidden();
+        } catch (err) {
+          message.error((err as Error).message || String(err));
+          throw err;
+        }
+      },
+    });
+  }
+
   const config: ActionItem[] = [];
   if (admin && flight.ok) {
     config.push({
@@ -88,10 +110,22 @@ export default function FlightRowMenu({
     });
   }
 
+  const manage: ActionItem[] = [
+    {
+      key: "hide",
+      label: "删除",
+      icon: <DeleteOutlined />,
+      tone: "danger",
+      help: "从架次列表隐藏。原始数据保留，再次核对同一路径会重新出现。",
+      onClick: () => run(confirmHide),
+    },
+  ];
+
   const groups = [
     { key: "work", title: "工作台", items: work },
     { key: "view", title: "查看", items: view },
     { key: "config", title: "配置", items: config },
+    { key: "manage", title: "管理", items: manage },
   ].filter((g) => g.items.length > 0);
 
   return (
