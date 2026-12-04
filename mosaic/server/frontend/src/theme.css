@@ -350,6 +350,11 @@ body,
   background: #fff7f7;
 }
 
+.workflow-node.is-active {
+  border-color: var(--mosaic-primary);
+  box-shadow: 0 6px 18px rgba(27, 107, 190, 0.12);
+}
+
 .param-field {
   margin-bottom: 8px;
   padding: 10px 12px;
@@ -3503,6 +3508,12 @@ body.is-col-resizing {
   display: flex;
   flex: none;
   gap: 8px;
+}
+
+.pb-scheme-id {
+  font-family: "IBM Plex Mono", Menlo, monospace;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .pb-scheme-name {

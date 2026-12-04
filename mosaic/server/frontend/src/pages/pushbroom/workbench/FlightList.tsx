@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Empty, Flex, Input, Modal, Progress, Segmented, Table, Tag, Typography, message } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { PlusOutlined, ReloadOutlined, SearchOutlined } from "@ant-design/icons";
@@ -75,6 +75,23 @@ export default function FlightList({
   const [filter, setFilter] = useState<Filter>("all");
   const [keyword, setKeyword] = useState("");
   const [addOpen, setAddOpen] = useState(false);
+  // 方案下拉在表格行里用弹层渲染。点选项时弹层会先关掉，点击落到这一行，不能因此打开任务列表
+  const popupPress = useRef(false);
+  useEffect(() => {
+    const down = (event: MouseEvent) => {
+      const el = event.target as HTMLElement | null;
+      if (el?.closest(".ant-select-dropdown, .ant-dropdown, .ant-picker-dropdown")) popupPress.current = true;
+    };
+    const click = () => {
+      popupPress.current = false;
+    };
+    document.addEventListener("mousedown", down, true);
+    document.addEventListener("click", click);
+    return () => {
+      document.removeEventListener("mousedown", down, true);
+      document.removeEventListener("click", click);
+    };
+  }, []);
   const [manualPath, setManualPath] = useState(DEFAULT_FLIGHT_PATH);
   const [manualError, setManualError] = useState<string[]>([]);
   const [checking, setChecking] = useState(false);
@@ -314,8 +331,9 @@ export default function FlightList({
         }}
         onRow={(item) => ({
           onClick: (e) => {
+            if (popupPress.current) return;
             const el = e.target as HTMLElement;
-            if (el.closest("button, a, .ant-popover, .job-action-popover, .ant-dropdown, .ant-modal, .image-inspect-modal")) return;
+            if (el.closest("button, a, .ant-popover, .job-action-popover, .ant-dropdown, .ant-select-dropdown, .ant-picker-dropdown, .ant-modal, .image-inspect-modal")) return;
             if (item.ok) onSelect(item.name);
           },
         })}

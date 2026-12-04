@@ -79,6 +79,7 @@ def _iso(value: datetime | None) -> str | None:
 def brief(db: Session, row: PushbroomProcessScheme) -> dict[str, Any]:
     return {
         "id": str(row.id),
+        "seq": int(row.seq),
         "name": row.name,
         "description": row.description or "",
         "created_by": _username(db, row.created_by),
@@ -120,7 +121,7 @@ def ensure_builtin_schemes(db: Session) -> list[str]:
 
 
 def list_schemes(db: Session) -> list[dict[str, Any]]:
-    rows = db.scalars(select(PushbroomProcessScheme).order_by(PushbroomProcessScheme.name.asc())).all()
+    rows = db.scalars(select(PushbroomProcessScheme).order_by(PushbroomProcessScheme.seq.asc())).all()
     return [brief(db, row) for row in rows]
 
 
@@ -194,10 +195,10 @@ def delete_scheme(db: Session, scheme_id: uuid.UUID) -> None:
     db.commit()
 
 
-def resolve(db: Session, scheme_id: uuid.UUID | None) -> tuple[dict[str, float | int], dict[str, str] | None]:
-    """选了方案就用方案里的值；没选用全局参数配置。返回值和提交时记下的方案名。"""
+def resolve(db: Session, scheme_id: uuid.UUID | None) -> tuple[dict[str, float | int], dict[str, Any] | None]:
+    """选了方案就用方案里的值；没选用全局参数配置。返回值和提交时记下的方案编号、名称。"""
     if scheme_id is None:
         return process.snapshot(db), None
     row = get_scheme(db, scheme_id)
     values = process.normalize(row.values if isinstance(row.values, dict) else {})
-    return values, {"id": str(row.id), "name": row.name}
+    return values, {"id": str(row.id), "seq": int(row.seq), "name": row.name}

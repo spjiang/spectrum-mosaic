@@ -311,7 +311,7 @@ def test_flight_items_attach_mount_and_latest_job(tmp_path, monkeypatch):
     good = FlightCheck(input_dir="/data/input/pushbroom/A", name="A", flight={"started_at": "2026-04-19T05:10:43+00:00"})
     older = FlightCheck(input_dir="/data/input/pushbroom/B", name="B", flight={"started_at": "2026-04-14T05:35:44+00:00"})
     bad = FlightCheck(input_dir="/data/input/pushbroom/C", name="C", errors=["缺少文件：figspec.gps"])
-    profile = SimpleNamespace(id=uuid.uuid4(), name="0414 安装", effective_from=datetime(2026, 4, 14).date(), along_offset_m=1.78, boresight_px=-49.8)
+    profile = SimpleNamespace(id=uuid.uuid4(), seq=1, name="0414 安装", effective_from=datetime(2026, 4, 14).date(), along_offset_m=1.78, boresight_px=-49.8)
     latest = _job(tmp_path, status="running", global_percent=40.0, current_stage="P3_align")
     monkeypatch.setattr(mounts, "load_profiles", lambda db: [profile])
     monkeypatch.setattr(mounts, "load_overrides", lambda db: {})
@@ -335,7 +335,7 @@ def test_create_job_copies_the_matched_mount(tmp_path, monkeypatch):
         data_roots=str(tmp_path), pushbroom_input_root=str(tmp_path / "in"), pushbroom_output_root=str(tmp_path / "out")
     )
     check = FlightCheck(input_dir=str(inp), name="FigSpec_X", flight={"bands": 10, "started_at": "2026-04-19T05:10:43+00:00"})
-    profile = SimpleNamespace(id=uuid.uuid4(), name="0419 安装", effective_from=None, along_offset_m=1.3, boresight_px=-30.0)
+    profile = SimpleNamespace(id=uuid.uuid4(), seq=2, name="0419 安装", effective_from=None, along_offset_m=1.3, boresight_px=-30.0)
     seen = {}
 
     def fake_resolve(db, name, started_at):
@@ -349,7 +349,7 @@ def test_create_job_copies_the_matched_mount(tmp_path, monkeypatch):
     job = svc.create_job(MagicMock(), settings, FakeMQPublisher(), user=user, admin=True, input_dir=str(inp), title="", params={})
     assert seen["args"] == ("FigSpec_X", "2026-04-19T05:10:43+00:00")
     assert job.params["along_offset_m"] == 1.3 and job.params["boresight_px"] == -30.0
-    assert job.params["mount_profile"] == {"id": str(profile.id), "name": "0419 安装", "source": "date"}
+    assert job.params["mount_profile"] == {"id": str(profile.id), "seq": 2, "name": "0419 安装", "source": "date"}
 
 
 def test_hide_flight_rejects_active_job(monkeypatch):

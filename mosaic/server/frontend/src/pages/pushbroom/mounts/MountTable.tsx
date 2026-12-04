@@ -114,6 +114,12 @@ export default function MountTable({
         tableLayout="auto"
         locale={{ emptyText: mounts.length ? "没有符合筛选条件的配置" : "还没有安装配置" }}
         columns={[
+          {
+            title: "编号",
+            dataIndex: "seq",
+            width: 72,
+            render: (seq: number) => <Typography.Text strong>#{seq}</Typography.Text>,
+          },
           { title: "名称", dataIndex: "name", ellipsis: true },
           { title: "生效日期", dataIndex: "effective_from" },
           {
@@ -156,7 +162,7 @@ export default function MountTable({
       />
       <Modal
         open={Boolean(editing)}
-        title="改名称和生效日期"
+        title={editing ? `改 #${editing.seq} 的名称和生效日期` : "改名称和生效日期"}
         okText="保存"
         cancelText="取消"
         confirmLoading={saving}

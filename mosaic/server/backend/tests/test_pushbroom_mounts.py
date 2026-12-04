@@ -13,12 +13,12 @@ from app.services import pushbroom_calibration as cal
 from app.services import pushbroom_mounts as mounts
 
 
-def _profile(name, day, along=1.78, bore=-49.8):
-    return SimpleNamespace(id=uuid.uuid4(), name=name, effective_from=day, along_offset_m=along, boresight_px=bore)
+def _profile(name, day, along=1.78, bore=-49.8, seq=1):
+    return SimpleNamespace(id=uuid.uuid4(), seq=seq, name=name, effective_from=day, along_offset_m=along, boresight_px=bore)
 
 
-P0414 = _profile("0414 安装", date(2026, 4, 14))
-P0419 = _profile("0419 安装", date(2026, 4, 19), along=1.3, bore=-30.0)
+P0414 = _profile("0414 安装", date(2026, 4, 14), seq=1)
+P0419 = _profile("0419 安装", date(2026, 4, 19), along=1.3, bore=-30.0, seq=2)
 PROFILES = [P0414, P0419]
 
 
@@ -54,6 +54,7 @@ def test_manual_override_beats_date():
 def test_mount_out_shapes():
     assert mounts.mount_out(mounts.Resolved("builtin")) == {
         "id": None,
+        "seq": None,
         "name": None,
         "source": "builtin",
         "along_offset_m": 1.7,
@@ -63,6 +64,7 @@ def test_mount_out_shapes():
     out = mounts.mount_out(mounts.Resolved("date", P0414))
     assert out == {
         "id": str(P0414.id),
+        "seq": 1,
         "name": "0414 安装",
         "source": "date",
         "along_offset_m": 1.78,
@@ -78,7 +80,7 @@ def test_apply_mount_copies_values_and_name():
         "along_offset_m": 1.78,
         "boresight_px": -49.8,
         "sample_sign": -1,
-        "mount_profile": {"id": str(P0414.id), "name": "0414 安装", "source": "manual"},
+        "mount_profile": {"id": str(P0414.id), "seq": 1, "name": "0414 安装", "source": "manual"},
     }
 
 

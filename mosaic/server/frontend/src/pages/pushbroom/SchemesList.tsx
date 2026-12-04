@@ -63,6 +63,12 @@ export default function SchemesListPage() {
         locale={{ emptyText: "还没有任务方案。不选方案时，拼图使用全局参数。" }}
         columns={[
           {
+            title: "方案 ID",
+            dataIndex: "seq",
+            width: 96,
+            render: (seq: number) => <Typography.Text strong>#{seq}</Typography.Text>,
+          },
+          {
             title: "名称",
             dataIndex: "name",
             width: 220,

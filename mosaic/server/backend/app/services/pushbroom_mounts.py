@@ -56,10 +56,11 @@ def resolve(profiles: Iterable[Any], override_id: uuid.UUID | None, day: date | 
 
 def mount_out(res: Resolved) -> dict[str, Any]:
     if res.profile is None:
-        return {"id": None, "name": None, "source": "builtin", **BUILTIN}
+        return {"id": None, "seq": None, "name": None, "source": "builtin", **BUILTIN}
     row = res.profile
     return {
         "id": str(row.id),
+        "seq": int(row.seq),
         "name": row.name,
         "source": res.source,
         "along_offset_m": row.along_offset_m,
@@ -80,7 +81,7 @@ def apply_mount(params: dict[str, Any], res: Resolved) -> dict[str, Any]:
     out["along_offset_m"] = float(row.along_offset_m)
     out["boresight_px"] = float(row.boresight_px)
     out["sample_sign"] = int(getattr(row, "sample_sign", None) or -1)
-    out["mount_profile"] = {"id": str(row.id), "name": row.name, "source": res.source}
+    out["mount_profile"] = {"id": str(row.id), "seq": int(row.seq), "name": row.name, "source": res.source}
     return out
 
 
@@ -114,6 +115,7 @@ def _utcnow() -> datetime:
 def profile_out(row: Any, matched: int, username: str | None) -> dict[str, Any]:
     return {
         "id": str(row.id),
+        "seq": int(row.seq),
         "name": row.name,
         "effective_from": row.effective_from.isoformat(),
         "along_offset_m": row.along_offset_m,
@@ -191,6 +193,7 @@ def create_profile(
         "pushbroom.mount.create",
         {"name": clean, "effective_from": effective_from.isoformat(), "run_id": str(run.id), **values},
     )
+    db.refresh(row)
     return row
 
 

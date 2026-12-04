@@ -71,7 +71,7 @@ export default function MountPickerModal({
             { value: AUTO, label: "按飞行日期自动选择" },
             ...(mounts || []).map((m) => ({
               value: m.id,
-              label: `${m.name}（${m.effective_from} 起） · ${meters(m.along_offset_m)} · ${pixels(m.boresight_px)}`,
+              label: `#${m.seq} ${m.name}（${m.effective_from} 起） · ${meters(m.along_offset_m)} · ${pixels(m.boresight_px)}`,
             })),
           ]}
         />

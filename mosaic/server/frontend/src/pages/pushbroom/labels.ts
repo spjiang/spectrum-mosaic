@@ -133,12 +133,15 @@ export function flightDay(f: PushbroomFlight): string {
 }
 
 export function mountName(m: PushbroomMountRef): string {
-  return m.source === "builtin" ? "内置（没有对应配置）" : m.name || "—";
+  if (m.source === "builtin") return "内置（没有对应配置）";
+  return m.seq ? `#${m.seq} ${m.name || "—"}` : m.name || "—";
 }
 
 /** 任务提交时抄下的安装配置，带数值 */
 export function jobSchemeName(p: PushbroomParams | undefined): string {
-  return p?.process_scheme?.name || "全局参数";
+  const scheme = p?.process_scheme;
+  if (!scheme?.name) return "全局参数";
+  return scheme.seq ? `#${scheme.seq} ${scheme.name}` : scheme.name;
 }
 
 export function jobMountText(p: PushbroomParams): string {
@@ -148,7 +151,8 @@ export function jobMountText(p: PushbroomParams): string {
   const m = p.mount_profile;
   if (!m) return p.along_offset_m != null ? `旧版相机标定 · ${values}` : `内置 · ${values}`;
   if (m.source === "builtin") return `内置（没有对应配置） · ${values}`;
-  return `${m.name}${m.source === "manual" ? "（手动）" : ""} · ${values}`;
+  const title = m.seq ? `#${m.seq} ${m.name}` : m.name;
+  return `${title}${m.source === "manual" ? "（手动）" : ""} · ${values}`;
 }
 
 /** 历次任务列表里的简短配置名 */
@@ -156,7 +160,8 @@ export function jobMountName(p: PushbroomParams | undefined): string {
   if (!p) return "—";
   const m = p.mount_profile;
   if (!m) return p.along_offset_m != null ? "旧版标定" : "内置";
-  return m.source === "builtin" ? "内置" : m.name || "—";
+  if (m.source === "builtin") return "内置";
+  return m.seq ? `#${m.seq} ${m.name || "—"}` : m.name || "—";
 }
 
 export function jobElapsedSeconds(job: PushbroomJob): number | null {

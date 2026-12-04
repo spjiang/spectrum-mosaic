@@ -233,6 +233,9 @@ class PushbroomMountProfile(Base):
 
     __tablename__ = "pushbroom_mount_profiles"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    seq: Mapped[int] = mapped_column(
+        Integer, unique=True, nullable=False, server_default=text("nextval('pushbroom_mount_profiles_seq')")
+    )
     name: Mapped[str] = mapped_column(Text, unique=True)
     effective_from: Mapped[date] = mapped_column(Date, unique=True)
     along_offset_m: Mapped[float] = mapped_column(Float)
@@ -252,6 +255,9 @@ class PushbroomProcessScheme(Base):
 
     __tablename__ = "pushbroom_process_schemes"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    seq: Mapped[int] = mapped_column(
+        Integer, unique=True, nullable=False, server_default=text("nextval('pushbroom_process_schemes_seq')")
+    )
     name: Mapped[str] = mapped_column(Text, unique=True)
     description: Mapped[str] = mapped_column(Text, default="")
     values: Mapped[dict] = mapped_column(JSONB, default=dict)

@@ -139,6 +139,7 @@ export type PushbroomProcessCatalog = {
 
 export type PushbroomScheme = {
   id: string;
+  seq: number;
   name: string;
   description: string;
   created_by: string | null;
@@ -183,6 +184,7 @@ export type PushbroomMountSource = "manual" | "date" | "builtin";
 /** 架次对应的安装配置。builtin 时 id、name 为空，数值是内置值。 */
 export type PushbroomMountRef = {
   id: string | null;
+  seq: number | null;
   name: string | null;
   source: PushbroomMountSource;
   along_offset_m: number;
@@ -210,6 +212,7 @@ export type PushbroomFlightItem = PushbroomCheck & {
 
 export type PushbroomMount = {
   id: string;
+  seq: number;
   name: string;
   /** YYYY-MM-DD，北京时间日期 */
   effective_from: string;
@@ -231,9 +234,9 @@ export type PushbroomParams = {
   along_offset_m?: number;
   boresight_px?: number;
   sample_sign?: number;
-  mount_profile?: { id?: string; name?: string; source: PushbroomMountSource };
+  mount_profile?: { id?: string; seq?: number; name?: string; source: PushbroomMountSource };
   /** 提交时选中的推扫处理方案。没有这项表示用的是全局参数配置 */
-  process_scheme?: { id: string; name: string };
+  process_scheme?: { id: string; seq?: number; name: string };
 };
 
 export type PushbroomCalibrationFlight = {

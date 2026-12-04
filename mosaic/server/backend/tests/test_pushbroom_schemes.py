@@ -19,12 +19,12 @@ def test_missing_scheme_uses_global_snapshot(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_chosen_scheme_overrides_global(monkeypatch: pytest.MonkeyPatch) -> None:
-    row = SimpleNamespace(id=uuid.uuid4(), name="低空", values={"min_length_m": 80})
+    row = SimpleNamespace(id=uuid.uuid4(), seq=3, name="低空", values={"min_length_m": 80})
     monkeypatch.setattr(schemes, "get_scheme", lambda db, scheme_id: row)
     values, chosen = schemes.resolve(MagicMock(), row.id)
     assert values["min_length_m"] == 80
     assert values["max_shift_m"] == defaults()["max_shift_m"]
-    assert chosen == {"id": str(row.id), "name": "低空"}
+    assert chosen == {"id": str(row.id), "seq": 3, "name": "低空"}
 
 
 def test_builtin_schemes_stay_within_the_catalog() -> None:

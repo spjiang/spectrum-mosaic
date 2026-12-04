@@ -5,7 +5,8 @@ import { useNavigate, useParams } from "react-router-dom";
 import { api, type PushbroomProcessCatalog } from "../../api";
 import { useAuth } from "../../auth";
 import { canConfigure } from "../../roles";
-import ProcessFieldGrid, { sameProcessValues } from "./ProcessFields";
+import { sameProcessValues } from "./ProcessFields";
+import ProcessWorkflow from "./ProcessWorkflow";
 
 /** 新建或编辑一套推扫处理方案。初始值来自当前全局参数，保存后与全局分开。 */
 export default function SchemeEditPage() {
@@ -21,6 +22,7 @@ export default function SchemeEditPage() {
   const [saved, setSaved] = useState<Record<string, number>>({});
   const [savedName, setSavedName] = useState("");
   const [savedDescription, setSavedDescription] = useState("");
+  const [seq, setSeq] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -38,6 +40,7 @@ export default function SchemeEditPage() {
         setSavedName(scheme?.name ?? "");
         setDescription(scheme?.description ?? "");
         setSavedDescription(scheme?.description ?? "");
+        setSeq(scheme?.seq ?? null);
       })
       .catch((err: Error) => {
         if (!cancelled) message.error(err.message || "读取任务方案失败");
@@ -108,9 +111,12 @@ export default function SchemeEditPage() {
           </Typography.Title>
           <Typography.Paragraph type="secondary" style={{ margin: "4px 0 0" }}>
             {creating
-              ? "先带入当前全局参数。保存后单独成一套，不改全局参数，也不改已经提交的任务。问号里是每一项的说明和允许范围。"
-              : "只改这一套。已经提交的任务仍用提交时记下的参数。问号里是每一项的说明和允许范围。"}
+              ? "先带入当前全局参数。保存后单独成一套，不改全局参数，也不改已经提交的任务。点下面的节点，只改这一步。"
+              : "只改这一套。已经提交的任务仍用提交时记下的参数。点下面的节点，只改这一步。"}
           </Typography.Paragraph>
+          {!creating && seq != null ? (
+            <Typography.Text type="secondary">方案 ID #{seq}</Typography.Text>
+          ) : null}
         </div>
         {allowEdit && (
           <div className="pb-scheme-actions">
@@ -147,7 +153,7 @@ export default function SchemeEditPage() {
           </div>
         </div>
       </Card>
-      <ProcessFieldGrid
+      <ProcessWorkflow
         groups={catalog?.groups ?? []}
         values={values}
         loading={loading}

@@ -410,6 +410,8 @@ def bootstrap(db: Session, settings: Settings) -> None:
     _ensure_sql_named(db, "032_pushbroom_flight_hide.sql")
     _ensure_sql_named(db, "033_pushbroom_sample_sign.sql")
     _ensure_sql_named(db, "034_pushbroom_process_schemes.sql")
+    _ensure_sql_named(db, "035_pushbroom_scheme_seq.sql")
+    _ensure_sql_named(db, "036_pushbroom_mount_seq.sql")
     from app.services.pushbroom_schemes import ensure_builtin_schemes
 
     ensure_builtin_schemes(db)

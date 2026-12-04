@@ -108,7 +108,7 @@ export default function SubmitPushbroomModal({
             placeholder="不选，使用全局参数"
             value={schemeId}
             onChange={(value) => setSchemeId(value)}
-            options={schemes.map((item) => ({ value: item.id, label: item.name }))}
+            options={schemes.map((item) => ({ value: item.id, label: `#${item.seq} ${item.name}` }))}
             style={{ width: "100%", marginTop: 6 }}
           />
         </div>

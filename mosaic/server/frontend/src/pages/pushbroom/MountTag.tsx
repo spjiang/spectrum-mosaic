@@ -6,7 +6,7 @@ export default function MountTag({ mount }: { mount: PushbroomMountRef }) {
   if (mount.source === "builtin") return <Tag color="orange">内置（没有对应配置）</Tag>;
   return (
     <Tag color="blue">
-      {mount.name}
+      {mount.seq ? `#${mount.seq} ${mount.name}` : mount.name}
       {mount.source === "manual" ? " · 手动" : ""}
     </Tag>
   );

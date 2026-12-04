@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Button, Flex, Typography, message } from "antd";
 import { api, type PushbroomProcessCatalog } from "../../api";
-import ProcessFieldGrid, { sameProcessValues } from "./ProcessFields";
+import { sameProcessValues } from "./ProcessFields";
+import ProcessWorkflow from "./ProcessWorkflow";
 
 /** 推扫全局处理参数。没选处理方案的拼图，以及标定，用这一组。 */
 export default function PushbroomParamsPage() {
@@ -72,7 +73,7 @@ export default function PushbroomParamsPage() {
           </Button>
         </Flex>
       </Flex>
-      <ProcessFieldGrid groups={catalog?.groups ?? []} values={values} loading={loading} onChange={change} />
+      <ProcessWorkflow groups={catalog?.groups ?? []} values={values} loading={loading} onChange={change} />
     </Flex>
   );
 }

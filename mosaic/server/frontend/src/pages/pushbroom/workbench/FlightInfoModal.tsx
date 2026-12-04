@@ -23,7 +23,12 @@ export default function FlightInfoModal({
       {flight.warnings.length > 0 && (
         <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={flight.warnings.join("；")} />
       )}
-      <Descriptions size="small" column={1} bordered>
+      <Descriptions
+        size="small"
+        column={1}
+        bordered
+        styles={{ label: { width: 112, minWidth: 112, whiteSpace: "nowrap" } }}
+      >
         <Descriptions.Item label="目录">
           <Typography.Text copyable style={{ wordBreak: "break-all" }}>
             {flight.input_dir}
