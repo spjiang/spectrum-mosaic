@@ -90,6 +90,15 @@ def test_at_bands_flag(tmp_path):
     assert params["at_bands"] == ["Color", "800nm"]
 
 
+def test_primary_band_accepts_non_color(tmp_path):
+    p = build_parser()
+    args = p.parse_args(
+        ["--input-dir", str(tmp_path), "--output-dir", str(tmp_path / "out"), "--primary-band", "560nm"]
+    )
+    params = args_to_params(args)
+    assert params["primary_band"] == "560nm"
+
+
 def test_preset_rgb_preview_forces_color(tmp_path):
     inp = tmp_path / "in"
     out = tmp_path / "out"

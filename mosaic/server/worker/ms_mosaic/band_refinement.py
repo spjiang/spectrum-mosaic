@@ -1,0 +1,1361 @@
+"""受约束的局部残差修正。
+
+在全局单应之后，用可靠匹配点估计平滑残差场。位移、梯度和外推都有上限，
+纹理不足或留出点没有变好时不修正。
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+# 残差网格按像幅自适应，大约 64 像元一格。固定 8×6 过粗，
+# 像方边缘 7～8 像素的局部错位会被平滑掉，还会把邻近区域拉偏。
+GRID_CELL_PX = 64
+MIN_GRID_COLS = 8
+MIN_GRID_ROWS = 6
+MIN_POINTS = 24
+MAX_SHIFT_PX = 10.0
+MAX_CORR_SHIFT_PX = 48.0
+MAX_NEIGHBOR_DELTA_PX = 2.5
+# 全局单应之后仍超过该距离的匹配视为野点，不参与残差估计。
+# 4.5 像素会丢掉边缘真实的 7～8 像素局部错位；上限与位移封顶一致，仍拒绝更大野点。
+MAX_INLIER_RESIDUAL_PX = 10.0
+# 特征点铺不满的植被区，用局部相关补剩余位移。响应和方向都要过关，避免把光谱差当成错位。
+CORR_HALF_PX = 96
+MIN_CORR_RESPONSE = 0.20
+MIN_CORR_NCC = 0.30
+MIN_LARGE_CORR_NCC = 0.45
+MIN_LARGE_CORR_RESPONSE = 0.30
+MIN_CORR_SHIFT_PX = 1.5
+MIN_CORR_CELLS = 6
+CORR_NCC_RADIUS = 48
+MIN_HOLDOUT = 8
+MIN_HOLDOUT_GAIN_PX = 0.15
+
+
+def fit_residual_grid(
+    src: np.ndarray,
+    dst: np.ndarray,
+    H: np.ndarray,
+    size: tuple[int, int],
+) -> dict | None:
+    """根据 src→dst 的匹配点和全局单应，估计目标像方上的残差网格。"""
+    import cv2
+
+    src = np.asarray(src, np.float32).reshape(-1, 2)
+    dst = np.asarray(dst, np.float32).reshape(-1, 2)
+    if len(src) < MIN_POINTS or len(dst) != len(src):
+        return None
+    proj = cv2.perspectiveTransform(src.reshape(-1, 1, 2), np.asarray(H, float)).reshape(-1, 2)
+    residual = dst - proj
+    err = np.linalg.norm(residual, axis=1)
+    ok = np.isfinite(residual).all(axis=1) & np.isfinite(proj).all(axis=1) & (err <= MAX_INLIER_RESIDUAL_PX)
+    if int(ok.sum()) < MIN_POINTS:
+        return None
+    src = src[ok]
+    dst = dst[ok]
+    proj = proj[ok]
+    residual = residual[ok]
+    hold = np.arange(len(src)) % 5 == 0
+    train = ~hold
+    if int(train.sum()) < MIN_POINTS or int(hold.sum()) < MIN_HOLDOUT:
+        return None
+    grid = _fit_grid(proj[train], residual[train], size)
+    if grid is None:
+        return None
+    before = np.linalg.norm(residual[hold], axis=1)
+    after = np.linalg.norm(residual[hold] - sample_residual(proj[hold], grid, size), axis=1)
+    # 全局中位会被已经对齐的大多数点主导。局部错位必须看尚未对齐的留出点，
+    # 否则边缘 7 像素误差会被判定为“没有改进”而整幅放弃纠正。
+    if float(np.median(after)) > float(np.median(before)) + 0.05:
+        return None
+    hard = before > 1.0
+    if int(hard.sum()) >= MIN_HOLDOUT:
+        if float(np.median(after[hard])) > float(np.median(before[hard])) - MIN_HOLDOUT_GAIN_PX:
+            return None
+    elif float(np.median(after)) > float(np.median(before)) - MIN_HOLDOUT_GAIN_PX:
+        return None
+    if float(np.percentile(after, 90)) > float(np.percentile(before, 90)) + 0.2:
+        return None
+    # 验收通过后用全部可靠点重估，供实际纠正使用。
+    return _fit_grid(proj, residual, size)
+
+
+def sample_residual(points: np.ndarray, grid: dict, size: tuple[int, int]) -> np.ndarray:
+    """在目标像方点上取样残差。"""
+    pts = np.asarray(points, np.float32).reshape(-1, 2)
+    w, h = size
+    cols = grid["dx"].shape[1]
+    rows = grid["dx"].shape[0]
+    gx = pts[:, 0] / max(w - 1, 1) * (cols - 1)
+    gy = pts[:, 1] / max(h - 1, 1) * (rows - 1)
+    mapped = np.column_stack([gx, gy])
+    dx = _sample_grid(grid["dx"], mapped, cols, rows)
+    dy = _sample_grid(grid["dy"], mapped, cols, rows)
+    return np.column_stack([dx, dy])
+
+
+def refine_residual_grid(
+    reference: np.ndarray,
+    warped: np.ndarray,
+    grid: dict | None,
+    size: tuple[int, int],
+) -> dict | None:
+    """在已有残差之后，用局部相关补上特征点没有覆盖到的剩余位移。"""
+    import cv2
+
+    ref = np.asarray(reference, np.float32)
+    src = np.asarray(warped, np.float32)
+    if ref.ndim != 2 or src.shape != ref.shape:
+        return grid
+    rows, cols = _grid_shape(size)
+    extra_dx = np.full((rows, cols), np.nan, np.float32)
+    extra_dy = np.full((rows, cols), np.nan, np.float32)
+    used = 0
+    width, height = size
+    for row in range(rows):
+        for col in range(cols):
+            u = int(round((col + 0.5) * width / cols))
+            v = int(round((row + 0.5) * height / rows))
+            item = _local_shift(
+                ref[max(v - CORR_HALF_PX, 0) : min(v + CORR_HALF_PX, height), max(u - CORR_HALF_PX, 0) : min(u + CORR_HALF_PX, width)],
+                src[max(v - CORR_HALF_PX, 0) : min(v + CORR_HALF_PX, height), max(u - CORR_HALF_PX, 0) : min(u + CORR_HALF_PX, width)],
+            )
+            if item is None:
+                continue
+            extra_dx[row, col] = -item[0]
+            extra_dy[row, col] = -item[1]
+            used += 1
+    extra_dx, extra_dy, used = _drop_isolated_large(extra_dx, extra_dy, used)
+    if used < MIN_CORR_CELLS:
+        return grid
+    extra_dx, extra_dy = _fill_supported(extra_dx, extra_dy)
+    extra_dx, extra_dy = _smooth_consistent(extra_dx, extra_dy)
+    if grid is None:
+        dx = extra_dx
+        dy = extra_dy
+    else:
+        dx = np.nan_to_num(np.asarray(grid["dx"], np.float32), nan=0.0) + cv2.resize(
+            extra_dx, (grid["dx"].shape[1], grid["dx"].shape[0]), interpolation=cv2.INTER_LINEAR
+        )
+        dy = np.nan_to_num(np.asarray(grid["dy"], np.float32), nan=0.0) + cv2.resize(
+            extra_dy, (grid["dy"].shape[1], grid["dy"].shape[0]), interpolation=cv2.INTER_LINEAR
+        )
+    dx, dy = _cap_shift(dx, dy, MAX_CORR_SHIFT_PX)
+    refined = {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": MAX_CORR_SHIFT_PX}
+    before = _sample_remaining(ref, src, size)
+    after_img = apply_residual(src, refined if grid is None else {"dx": extra_dx, "dy": extra_dy, "max_shift": MAX_CORR_SHIFT_PX})
+    after = _sample_remaining(ref, after_img, size)
+    if before and after:
+        before_arr = np.asarray(before, float)
+        after_arr = np.asarray(after, float)
+        if float(np.percentile(after_arr, 90)) > float(np.percentile(before_arr, 90)) + 0.3:
+            return grid
+        if int((after_arr > 3.0).sum()) > int((before_arr > 3.0).sum()):
+            return grid
+        if float(np.median(after_arr)) > float(np.median(before_arr)) + 0.25:
+            return grid
+    return refined
+
+
+# 多光谱簇相对参考波段的剩余位移通常小于 Color 残差，但仍可能超过工程验收。
+CLUSTER_MIN_SHIFT_PX = 0.35
+CLUSTER_MAX_SHIFT_PX = 3.0
+CLUSTER_AGREE_PX = 0.55
+CLUSTER_MIN_CELLS = 6
+CLUSTER_MIN_RESPONSE = 0.20
+CLUSTER_MIN_NCC = 0.35
+CLUSTER_HALF_PX = 96
+# 成簇看正式验收同类的相位 P95。内部相关测量会把已对齐的近红外估高，导致簇长不起来。
+CLUSTER_GROW_P95_PX = 0.60
+PHASE_WINDOW_PX = 384
+PHASE_MIN_RESPONSE = 0.25
+
+
+def apply_residual_chain(arr: np.ndarray, residual) -> np.ndarray:
+    """按估计顺序施加一次或多次残差。合成位移场一次重采样不能代替顺序纠正。"""
+    if residual is None:
+        return arr
+    if isinstance(residual, (list, tuple)):
+        out = arr
+        for grid in residual:
+            out = apply_residual(out, grid)
+        return out
+    return apply_residual(arr, residual)
+
+
+def compose_residual(base: dict | None, extra: dict | None) -> dict | None:
+    """把后一次残差叠加到已有残差上。两次修正作用在同一目标像方。"""
+    import cv2
+
+    if extra is None:
+        return base
+    if base is None:
+        return extra
+    rows, cols = np.asarray(base["dx"]).shape
+    extra_dx = cv2.resize(np.asarray(extra["dx"], np.float32), (cols, rows), interpolation=cv2.INTER_LINEAR)
+    extra_dy = cv2.resize(np.asarray(extra["dy"], np.float32), (cols, rows), interpolation=cv2.INTER_LINEAR)
+    dx = np.nan_to_num(np.asarray(base["dx"], np.float32), nan=0.0) + extra_dx
+    dy = np.nan_to_num(np.asarray(base["dy"], np.float32), nan=0.0) + extra_dy
+    max_shift = max(float(base.get("max_shift") or MAX_SHIFT_PX), float(extra.get("max_shift") or CLUSTER_MAX_SHIFT_PX))
+    dx, dy = _cap_shift(dx, dy, max_shift)
+    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": max_shift}
+
+
+def estimate_cluster_residual(
+    reference: np.ndarray,
+    warped_bands: dict[str, np.ndarray],
+    ref: str,
+    size: tuple[int, int],
+) -> tuple[dict | None, list[str]]:
+    """估计一组光谱相邻、剩余位移一致的波段相对参考波段的共同残差。
+
+    只修正至少两个波段组成的簇，避免单独拉动一个波段后破坏已经对齐的相邻通道。
+    """
+    from ms_mosaic.band_registry import wavelength_nm
+
+    ref_img = np.asarray(reference, np.float32)
+    if ref_img.ndim != 2:
+        return None, []
+    names = [band for band in warped_bands if band != ref and wavelength_nm(band) is not None]
+    if len(names) < 2:
+        return None, []
+    ref_wl = wavelength_nm(ref)
+    left = sorted(band for band in names if (wavelength_nm(band) or 0) < (ref_wl or 0))
+    right = sorted((band for band in names if (wavelength_nm(band) or 0) > (ref_wl or 0)), reverse=True)
+    candidates = []
+    for side in (left, right):
+        group = _grow_cluster(side, warped_bands, size, ref_img, ref)
+        if len(group) >= 2:
+            candidates.append(group)
+    best = None
+    best_members: list[str] = []
+    best_gain = 0.0
+    for group in candidates:
+        grid = _cluster_grid(ref_img, [warped_bands[band] for band in group], size)
+        if grid is None:
+            continue
+        if not _cluster_accept(ref_img, warped_bands, ref, group, grid, size):
+            continue
+        before = _group_remaining_p95(ref_img, warped_bands, group, size)
+        after_imgs = {band: apply_residual(warped_bands[band], grid) for band in group}
+        after = _group_remaining_p95(ref_img, after_imgs, group, size)
+        gain = before - after
+        if gain > best_gain:
+            best = grid
+            best_members = group
+            best_gain = gain
+    if best is None or best_gain < 0.10:
+        return None, []
+    return best, best_members
+
+
+def _grow_cluster(
+    bands_far_to_near: list[str],
+    warped_bands: dict,
+    size: tuple[int, int],
+    reference: np.ndarray | None = None,
+    ref: str | None = None,
+) -> list[str]:
+    """从光谱远端向参考波段生长：相邻波段内部已经对齐时，作为同一簇处理。
+
+    已经对齐到参考波段的近邻不再并入远侧簇，避免把已合格通道一起拉动。
+    """
+    group: list[str] = []
+    for band in bands_far_to_near:
+        if band not in warped_bands:
+            if group:
+                break
+            continue
+        vs_ref = None
+        if reference is not None and ref is not None and band != ref:
+            vs_ref = _phase_pair_p95(reference, warped_bands[band], size)
+        if not group:
+            if vs_ref is not None and vs_ref <= 0.50:
+                continue
+            group = [band]
+            continue
+        if vs_ref is not None and vs_ref <= 0.50:
+            break
+        pair = _phase_pair_p95(warped_bands[group[-1]], warped_bands[band], size)
+        if pair is None or pair > CLUSTER_GROW_P95_PX:
+            break
+        group.append(band)
+    return group if len(group) >= 2 else []
+
+
+def _band_remaining(reference: np.ndarray, warped: np.ndarray, size: tuple[int, int]):
+    width, height = size
+    samples = []
+    for v in range(CLUSTER_HALF_PX, height - CLUSTER_HALF_PX, 64):
+        for u in range(CLUSTER_HALF_PX, width - CLUSTER_HALF_PX, 64):
+            item = _cluster_measure(
+                reference[max(v - CLUSTER_HALF_PX, 0) : min(v + CLUSTER_HALF_PX, height), max(u - CLUSTER_HALF_PX, 0) : min(u + CLUSTER_HALF_PX, width)],
+                warped[max(v - CLUSTER_HALF_PX, 0) : min(v + CLUSTER_HALF_PX, height), max(u - CLUSTER_HALF_PX, 0) : min(u + CLUSTER_HALF_PX, width)],
+            )
+            if item is not None:
+                samples.append(item)
+    if len(samples) < 4:
+        return None
+    arr = np.asarray(samples, float)
+    vec = np.median(arr, axis=0)
+    return vec, float(np.hypot(vec[0], vec[1]))
+
+
+def _cluster_measure(reference: np.ndarray, warped: np.ndarray):
+    import cv2
+
+    a = np.nan_to_num(np.asarray(reference, np.float32), nan=0.0)
+    b = np.nan_to_num(np.asarray(warped, np.float32), nan=0.0)
+    if a.size < 64 or b.shape != a.shape or float(a.std()) < 1.0 or float(b.std()) < 1.0:
+        return None
+    ga = cv2.magnitude(cv2.Sobel(a, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(a, cv2.CV_32F, 0, 1, ksize=3))
+    gb = cv2.magnitude(cv2.Sobel(b, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(b, cv2.CV_32F, 0, 1, ksize=3))
+    window = cv2.createHanningWindow((ga.shape[1], ga.shape[0]), cv2.CV_32F)
+    (dx, dy), response = cv2.phaseCorrelate(ga - float(ga.mean()), gb - float(gb.mean()), window)
+    if float(response) < CLUSTER_MIN_RESPONSE:
+        return None
+    radius = 16
+    margin = radius + 8
+    if ga.shape[0] <= 2 * margin or ga.shape[1] <= 2 * margin:
+        return None
+    template = ga[margin : ga.shape[0] - margin, margin : ga.shape[1] - margin]
+    if float(template.std()) < 1e-6:
+        return None
+    result = cv2.matchTemplate(gb, template, cv2.TM_CCOEFF_NORMED)
+    _, score, _, loc = cv2.minMaxLoc(result)
+    ndx = float(loc[0] - margin)
+    ndy = float(loc[1] - margin)
+    if float(score) < CLUSTER_MIN_NCC:
+        return None
+    if abs(float(dx) - ndx) > 1.5 or abs(float(dy) - ndy) > 1.5:
+        return None
+    shift = 0.5 * (float(np.hypot(dx, dy)) + float(np.hypot(ndx, ndy)))
+    if shift > CLUSTER_MAX_SHIFT_PX:
+        return None
+    return 0.5 * (float(dx) + ndx), 0.5 * (float(dy) + ndy)
+
+
+def _cluster_local_shift(reference: np.ndarray, warped: np.ndarray):
+    item = _cluster_measure(reference, warped)
+    if item is None:
+        return None
+    if float(np.hypot(item[0], item[1])) < CLUSTER_MIN_SHIFT_PX:
+        return None
+    return item
+
+
+def _cluster_grid(reference: np.ndarray, members: list[np.ndarray], size: tuple[int, int]) -> dict | None:
+    width, height = size
+    rows, cols = _grid_shape(size)
+    dx = np.full((rows, cols), np.nan, np.float32)
+    dy = np.full((rows, cols), np.nan, np.float32)
+    used = 0
+    for row in range(rows):
+        for col in range(cols):
+            u = int(round((col + 0.5) * width / cols))
+            v = int(round((row + 0.5) * height / rows))
+            samples = []
+            ref_win = reference[
+                max(v - CLUSTER_HALF_PX, 0) : min(v + CLUSTER_HALF_PX, height),
+                max(u - CLUSTER_HALF_PX, 0) : min(u + CLUSTER_HALF_PX, width),
+            ]
+            for image in members:
+                src_win = image[
+                    max(v - CLUSTER_HALF_PX, 0) : min(v + CLUSTER_HALF_PX, height),
+                    max(u - CLUSTER_HALF_PX, 0) : min(u + CLUSTER_HALF_PX, width),
+                ]
+                item = _cluster_local_shift(ref_win, src_win)
+                if item is not None:
+                    samples.append(item)
+            if len(samples) < 2:
+                continue
+            arr = np.asarray(samples, float)
+            med = np.median(arr, axis=0)
+            if float(np.max(np.linalg.norm(arr - med, axis=1))) > CLUSTER_AGREE_PX:
+                continue
+            dx[row, col] = -float(med[0])
+            dy[row, col] = -float(med[1])
+            used += 1
+    if used < CLUSTER_MIN_CELLS:
+        return None
+    dx = np.nan_to_num(dx, nan=0.0)
+    dy = np.nan_to_num(dy, nan=0.0)
+    dx, dy = _cap_shift(dx, dy, CLUSTER_MAX_SHIFT_PX)
+    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": CLUSTER_MAX_SHIFT_PX}
+
+
+def _group_remaining_p95(reference, warped_bands, group, size) -> float:
+    values = []
+    for band in group:
+        item = _phase_pair_p95(reference, np.asarray(warped_bands[band], np.float32), size)
+        if item is not None:
+            values.append(item)
+    return float(np.median(values)) if values else 0.0
+
+
+def _phase_pair_p95(a: np.ndarray, b: np.ndarray, size: tuple[int, int]) -> float | None:
+    """用正式验收同一套相位窗口估计一对影像的 P95 偏差。"""
+    from ms_mosaic.band_alignment_qa import (
+        MIN_RESPONSE,
+        MIN_VALID,
+        WINDOW,
+        _phase_shift,
+        _structure_ok,
+        _valid_fraction,
+        _window_origins,
+    )
+
+    left = np.nan_to_num(np.asarray(a, np.float32), nan=0.0)
+    right = np.nan_to_num(np.asarray(b, np.float32), nan=0.0)
+    if left.ndim != 2 or right.shape != left.shape:
+        return None
+    height, width = left.shape
+    win = WINDOW if min(height, width) >= WINDOW else min(height, width)
+    if win < 64:
+        return None
+    values = []
+    for x, y in _window_origins(height, width, win):
+        wa = left[y : y + win, x : x + win]
+        wb = right[y : y + win, x : x + win]
+        if _valid_fraction(wa) < MIN_VALID or _valid_fraction(wb) < MIN_VALID:
+            continue
+        if not _structure_ok(wa) or not _structure_ok(wb):
+            continue
+        dx, dy, response = _phase_shift(wa, wb)
+        if response < MIN_RESPONSE:
+            continue
+        values.append(float(np.hypot(dx, dy)))
+    if len(values) < 3:
+        return None
+    return float(np.percentile(values, 95))
+
+
+def _single_band_grid(reference: np.ndarray, image: np.ndarray, size: tuple[int, int]) -> dict | None:
+    width, height = size
+    rows, cols = _grid_shape(size)
+    dx = np.full((rows, cols), np.nan, np.float32)
+    dy = np.full((rows, cols), np.nan, np.float32)
+    used = 0
+    for row in range(rows):
+        for col in range(cols):
+            u = int(round((col + 0.5) * width / cols))
+            v = int(round((row + 0.5) * height / rows))
+            item = _cluster_local_shift(
+                reference[
+                    max(v - CLUSTER_HALF_PX, 0) : min(v + CLUSTER_HALF_PX, height),
+                    max(u - CLUSTER_HALF_PX, 0) : min(u + CLUSTER_HALF_PX, width),
+                ],
+                image[
+                    max(v - CLUSTER_HALF_PX, 0) : min(v + CLUSTER_HALF_PX, height),
+                    max(u - CLUSTER_HALF_PX, 0) : min(u + CLUSTER_HALF_PX, width),
+                ],
+            )
+            if item is None:
+                continue
+            dx[row, col] = -float(item[0])
+            dy[row, col] = -float(item[1])
+            used += 1
+    if used < CLUSTER_MIN_CELLS:
+        return None
+    dx = np.nan_to_num(dx, nan=0.0)
+    dy = np.nan_to_num(dy, nan=0.0)
+    dx, dy = _cap_shift(dx, dy, CLUSTER_MAX_SHIFT_PX)
+    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": CLUSTER_MAX_SHIFT_PX}
+
+
+def _isolated_accept(reference, warped_bands, ref, band, grid, size) -> bool:
+    from ms_mosaic.band_registry import wavelength_nm
+
+    corrected = apply_residual(warped_bands[band], grid)
+    before = _phase_pair_p95(reference, warped_bands[band], size)
+    after = _phase_pair_p95(reference, corrected, size)
+    if before is None or after is None or after > before - 0.05:
+        return False
+    names = [name for name in warped_bands if name != ref and wavelength_nm(name) is not None]
+    names.append(ref)
+    names = sorted(set(names), key=lambda name: (wavelength_nm(name) or 0, name))
+    if band not in names:
+        return False
+    idx = names.index(band)
+    for nb in (names[idx - 1] if idx else None, names[idx + 1] if idx + 1 < len(names) else None):
+        if nb is None or nb == ref or nb not in warped_bands:
+            continue
+        pair_before = _phase_pair_p95(warped_bands[band], warped_bands[nb], size)
+        pair_after = _phase_pair_p95(corrected, warped_bands[nb], size)
+        if pair_before is None or pair_after is None:
+            continue
+        # 已经对齐的邻带不能被单波段拉动拆开。簇生长阈值以内都视为同一簇。
+        if pair_before <= CLUSTER_GROW_P95_PX:
+            return False
+        if pair_after > pair_before + 0.10:
+            return False
+    return True
+
+
+def _smooth_grid(grid: dict) -> dict:
+    import cv2
+
+    return {
+        "dx": cv2.GaussianBlur(np.asarray(grid["dx"], np.float32), (0, 0), 1.2),
+        "dy": cv2.GaussianBlur(np.asarray(grid["dy"], np.float32), (0, 0), 1.2),
+        "max_shift": grid.get("max_shift", CLUSTER_MAX_SHIFT_PX),
+    }
+
+
+def _wavelength_names(images: dict, ref: str) -> list[str]:
+    from ms_mosaic.band_registry import wavelength_nm
+
+    names = [band for band in images if wavelength_nm(band) is not None]
+    if ref not in names and ref in images:
+        names.append(ref)
+    return sorted(set(names), key=lambda band: (wavelength_nm(band) or 0, band))
+
+
+def _aligned_cluster_away(band: str, images: dict, ref: str, size: tuple[int, int]) -> list[str]:
+    from ms_mosaic.band_registry import wavelength_nm
+
+    names = _wavelength_names(images, ref)
+    if band not in names:
+        return [band]
+    idx = names.index(band)
+    step = 1 if (wavelength_nm(band) or 0) > (wavelength_nm(ref) or 0) else -1
+    group = [band]
+    prev = band
+    j = idx + step
+    while 0 <= j < len(names):
+        nxt = names[j]
+        if nxt == ref or nxt not in images:
+            break
+        pair = _phase_pair_p95(images[prev], images[nxt], size)
+        if pair is None or pair > CLUSTER_GROW_P95_PX:
+            break
+        group.append(nxt)
+        prev = nxt
+        j += step
+    return group
+
+
+def _nearest_aligned_anchor(band: str, images: dict, ref: str, size: tuple[int, int]) -> str | None:
+    from ms_mosaic.band_registry import wavelength_nm
+
+    names = _wavelength_names(images, ref)
+    if band not in names or ref not in images:
+        return None
+    idx = names.index(band)
+    step = -1 if (wavelength_nm(band) or 0) > (wavelength_nm(ref) or 0) else 1
+    j = idx + step
+    while 0 <= j < len(names):
+        cand = names[j]
+        if cand in images:
+            if cand == ref:
+                return cand
+            cand_p95 = _phase_pair_p95(images[ref], images[cand], size)
+            if cand_p95 is not None and cand_p95 <= 0.50:
+                return cand
+        j += step
+    return None
+
+
+def _bridge_accept(images, corrected, group, ref, anchor, size) -> bool:
+    band = group[0]
+    before_pair = _phase_pair_p95(images[anchor], images[band], size)
+    after_pair = _phase_pair_p95(images[anchor], corrected[band], size)
+    if before_pair is None or after_pair is None or after_pair > before_pair - 0.05:
+        return False
+    for item in group:
+        vs_before = _phase_pair_p95(images[ref], images[item], size)
+        vs_after = _phase_pair_p95(images[ref], corrected[item], size)
+        if vs_before is not None and vs_after is not None and vs_after > vs_before + 0.08:
+            return False
+    for left, right in zip(group, group[1:]):
+        before = _phase_pair_p95(images[left], images[right], size)
+        after = _phase_pair_p95(corrected[left], corrected[right], size)
+        if before is not None and after is not None and after > before + 0.08:
+            return False
+    return True
+
+
+def _neighbor_bridge_pass(images: dict, ref: str, size: tuple[int, int], store) -> None:
+    """用已对齐的光谱近邻做桥，把仍超标的内部对齐簇整簇拉过去。"""
+    from ms_mosaic.band_registry import wavelength_nm
+
+    claimed: set[str] = set()
+    names = [band for band in images if band != ref and wavelength_nm(band) is not None]
+    names = sorted(names, key=lambda band: abs((wavelength_nm(band) or 0) - (wavelength_nm(ref) or 0)))
+    for band in names:
+        if band in claimed or band not in images:
+            continue
+        vs_ref = _phase_pair_p95(images[ref], images[band], size)
+        anchor = _nearest_aligned_anchor(band, images, ref, size)
+        pair = None if anchor is None else _phase_pair_p95(images[anchor], images[band], size)
+        if vs_ref is not None and vs_ref <= 0.50:
+            continue
+        if vs_ref is None and (pair is None or pair <= 0.50):
+            continue
+        if anchor is None or anchor == ref or pair is None or pair <= 0.35:
+            continue
+        group = _aligned_cluster_away(band, images, ref, size)
+        if any(item in claimed for item in group):
+            continue
+        grid = _single_band_grid(images[anchor], images[band], size)
+        if grid is None:
+            continue
+        chosen = None
+        for candidate in (grid, _smooth_grid(grid)):
+            corrected = {item: apply_residual(images[item], candidate) for item in group}
+            if _bridge_accept(images, corrected, group, ref, anchor, size):
+                chosen = candidate
+                break
+        if chosen is None:
+            continue
+        for item in group:
+            store(item, chosen)
+            claimed.add(item)
+
+
+def _refine_near_reference(images: dict, ref: str, size: tuple[int, int], store) -> None:
+    """参考波段近邻若仍接近验收上限，继续向参考波段收紧，给远侧簇提供更稳的桥。"""
+    from ms_mosaic.band_registry import wavelength_nm
+
+    names = [band for band in images if band != ref and wavelength_nm(band) is not None]
+    names = sorted(names, key=lambda band: abs((wavelength_nm(band) or 0) - (wavelength_nm(ref) or 0)))
+    names_sorted = _wavelength_names(images, ref)
+    for band in names:
+        before = _phase_pair_p95(images[ref], images[band], size)
+        if before is None or before <= 0.40:
+            continue
+        idx = names_sorted.index(band)
+        grid = _single_band_grid(images[ref], images[band], size)
+        if grid is None:
+            continue
+        corrected = apply_residual(images[band], grid)
+        after = _phase_pair_p95(images[ref], corrected, size)
+        if after is None or after > before - 0.04:
+            continue
+        blocked = False
+        for nb in (
+            names_sorted[idx - 1] if idx else None,
+            names_sorted[idx + 1] if idx + 1 < len(names_sorted) else None,
+        ):
+            if nb is None or nb == ref or nb not in images:
+                continue
+            pair_before = _phase_pair_p95(images[band], images[nb], size)
+            pair_after = _phase_pair_p95(corrected, images[nb], size)
+            if pair_before is not None and pair_after is not None and pair_before <= CLUSTER_GROW_P95_PX and pair_after > pair_before + 0.08:
+                blocked = True
+        if blocked:
+            continue
+        store(band, grid)
+
+
+def estimate_remaining_correction(
+    reference: np.ndarray,
+    warped_bands: dict[str, np.ndarray],
+    ref: str,
+    size: tuple[int, int],
+) -> dict[str, list]:
+    """在簇残差之后继续收剩余错位。已对齐的邻对不能被单波段拉动拆开。
+
+    返回每个波段按估计顺序排列的残差步骤。生产重采样必须按这个顺序施加，
+    不能把多步位移场加总后只重采样一次。
+    """
+    from ms_mosaic.band_registry import wavelength_nm
+
+    images = {band: np.asarray(image, np.float32) for band, image in warped_bands.items()}
+    corrections: dict[str, list] = {}
+    ref_img = np.asarray(reference, np.float32)
+    images[ref] = ref_img
+
+    def _store(band: str, grid: dict) -> None:
+        corrections.setdefault(band, []).append(grid)
+        images[band] = apply_residual(images[band], grid)
+
+    _neighbor_bridge_pass(images, ref, size, _store)
+
+    for _ in range(2):
+        grid, members = estimate_cluster_residual(ref_img, images, ref, size)
+        if grid is None or len(members) < 2:
+            break
+        for band in members:
+            _store(band, grid)
+
+    _refine_near_reference(images, ref, size, _store)
+    _neighbor_bridge_pass(images, ref, size, _store)
+
+    for _ in range(2):
+        grid, members = estimate_cluster_residual(ref_img, images, ref, size)
+        if grid is None or len(members) < 2:
+            break
+        for band in members:
+            _store(band, grid)
+
+    names = [band for band in images if band != ref and wavelength_nm(band) is not None]
+    names = sorted(names, key=lambda band: abs((wavelength_nm(band) or 0) - (wavelength_nm(ref) or 0)))
+    for band in names:
+        before = _phase_pair_p95(ref_img, images[band], size)
+        if before is None or before <= 0.50:
+            continue
+        grid = _single_band_grid(ref_img, images[band], size)
+        if grid is None or not _isolated_accept(ref_img, images, ref, band, grid, size):
+            continue
+        _store(band, grid)
+
+    _follow_cluster_to_reference(images, ref, size, _store)
+    _restore_adjacent_pairs(images, ref, size, _store)
+    _follow_cluster_to_reference(images, ref, size, _store)
+    _restore_adjacent_pairs(images, ref, size, _store)
+    _tighten_over_reference(images, ref, size, _store)
+    snapshot_images = {band: np.array(image, copy=True) for band, image in images.items()}
+    snapshot_corr = {band: list(steps) for band, steps in corrections.items()}
+    for _ in range(3):
+        _official_over_reference(images, ref, size, _store)
+        _official_restore_adjacent(images, ref, size, _store)
+    if not _official_final_ok(snapshot_images, images, ref, size):
+        for band, image in snapshot_images.items():
+            images[band] = image
+        corrections.clear()
+        corrections.update(snapshot_corr)
+    return corrections
+
+
+def _store_group(images, group, grid, store) -> None:
+    for band in group:
+        store(band, grid)
+
+
+def _follow_cluster_to_reference(images: dict, ref: str, size: tuple[int, int], store) -> None:
+    """近参考波段向参考收紧时，带动内部已经对齐的远侧簇一起移动。"""
+    from ms_mosaic.band_registry import wavelength_nm
+
+    names = _wavelength_names(images, ref)
+    ordered = sorted((band for band in names if band != ref), key=lambda band: abs((wavelength_nm(band) or 0) - (wavelength_nm(ref) or 0)))
+    for band in ordered:
+        before = _phase_pair_p95(images[ref], images[band], size)
+        if before is None or before <= 0.40:
+            continue
+        grid = _single_band_grid(images[ref], images[band], size)
+        if grid is None:
+            continue
+        group = [band] + [item for item in _aligned_cluster_away(band, images, ref, size) if item != band]
+        chosen = None
+        for candidate in (grid, _smooth_grid(grid)):
+            corrected = {item: apply_residual(images[item], candidate) for item in group}
+            after = _phase_pair_p95(images[ref], corrected[band], size)
+            if after is None or after > before - 0.03:
+                continue
+            blocked = False
+            for item in group:
+                vs_before = _phase_pair_p95(images[ref], images[item], size)
+                vs_after = _phase_pair_p95(images[ref], corrected[item], size)
+                if vs_before is not None and vs_after is not None and vs_after > vs_before + 0.05:
+                    blocked = True
+                    break
+            if blocked:
+                continue
+            for left, right in zip(group, group[1:]):
+                pair_before = _phase_pair_p95(images[left], images[right], size)
+                pair_after = _phase_pair_p95(corrected[left], corrected[right], size)
+                if pair_before is not None and pair_after is not None and pair_after > pair_before + 0.05:
+                    blocked = True
+                    break
+            if blocked:
+                continue
+            idx = names.index(band)
+            step = -1 if (wavelength_nm(band) or 0) > (wavelength_nm(ref) or 0) else 1
+            inward = names[idx + step] if 0 <= idx + step < len(names) else None
+            if inward and inward != ref and inward in images:
+                pair_before = _phase_pair_p95(images[band], images[inward], size)
+                pair_after = _phase_pair_p95(corrected[band], images[inward], size)
+                if pair_before is not None and pair_after is not None and pair_before <= CLUSTER_GROW_P95_PX and pair_after > pair_before + 0.08:
+                    continue
+            chosen = candidate
+            break
+        if chosen is None:
+            continue
+        _store_group(images, group, chosen, store)
+
+
+def _restore_adjacent_pairs(images: dict, ref: str, size: tuple[int, int], store) -> None:
+    """整簇跟随后，把被拉开的光谱邻对收回来，且不把已合格的参考比较重新拉超。"""
+    names = _wavelength_names(images, ref)
+    for left, right in zip(names, names[1:]):
+        if left == ref or right == ref or left not in images or right not in images:
+            continue
+        pair = _phase_pair_p95(images[left], images[right], size)
+        if pair is None or pair <= 0.50:
+            continue
+        left_ref = _phase_pair_p95(images[ref], images[left], size)
+        right_ref = _phase_pair_p95(images[ref], images[right], size)
+        from ms_mosaic.band_registry import wavelength_nm
+
+        if (wavelength_nm(left) or 0) < (wavelength_nm(right) or 0):
+            near, far = left, right
+            near_ref, far_ref = left_ref, right_ref
+        else:
+            near, far = right, left
+            near_ref, far_ref = right_ref, left_ref
+        if near_ref is not None and far_ref is not None and far_ref + 0.02 < near_ref:
+            anchor, band = far, near
+        else:
+            anchor, band = near, far
+        group = [band]
+        if band == far:
+            group = _aligned_cluster_away(band, images, ref, size)
+        grid = _single_band_grid(images[anchor], images[band], size)
+        if grid is None:
+            continue
+        chosen = None
+        for candidate in (grid, _smooth_grid(grid)):
+            corrected = dict(images)
+            for item in group:
+                corrected[item] = apply_residual(images[item], candidate)
+            after = _phase_pair_p95(corrected[left], corrected[right], size)
+            pair_ok = after is not None and after <= pair - 0.02
+            if not pair_ok:
+                continue
+            safe = True
+            for item in group:
+                vs_before = _phase_pair_p95(images[ref], images[item], size)
+                vs_after = _phase_pair_p95(images[ref], corrected[item], size)
+                if vs_before is None or vs_after is None:
+                    continue
+                if vs_before <= 0.50 and vs_after > 0.50:
+                    safe = False
+                if vs_after > vs_before + 0.08:
+                    safe = False
+            if safe:
+                chosen = candidate
+                break
+        if chosen is None:
+            continue
+        _store_group(images, group, chosen, store)
+
+
+def _tighten_over_reference(images: dict, ref: str, size: tuple[int, int], store) -> None:
+    """相对参考仍超标时，继续向已对齐近邻收紧，但不把已合格波段重新拉超。"""
+    from ms_mosaic.band_registry import wavelength_nm
+
+    names = [band for band in images if band != ref and wavelength_nm(band) is not None]
+    names = sorted(names, key=lambda band: abs((wavelength_nm(band) or 0) - (wavelength_nm(ref) or 0)))
+    for band in names:
+        before = _phase_pair_p95(images[ref], images[band], size)
+        if before is None or before <= 0.50:
+            continue
+        anchor = _nearest_aligned_anchor(band, images, ref, size) or ref
+        group = _aligned_cluster_away(band, images, ref, size)
+        grid = _single_band_grid(images[anchor], images[band], size)
+        if grid is None:
+            continue
+        chosen = None
+        for candidate in (grid, _smooth_grid(grid)):
+            corrected = {item: apply_residual(images[item], candidate) for item in group}
+            after = _phase_pair_p95(images[ref], corrected[band], size)
+            if after is None or after > before - 0.02:
+                continue
+            safe = True
+            for item in group:
+                vs_before = _phase_pair_p95(images[ref], images[item], size)
+                vs_after = _phase_pair_p95(images[ref], corrected[item], size)
+                if vs_before is not None and vs_after is not None and vs_before <= 0.50 and vs_after > 0.50:
+                    safe = False
+            if safe:
+                chosen = candidate
+                break
+        if chosen is None:
+            continue
+        _store_group(images, group, chosen, store)
+
+
+def _official_band_grid(reference: np.ndarray, image: np.ndarray, size: tuple[int, int]) -> dict | None:
+    """用正式验收同一套 384 窗口估计平滑残差。96 像素格子会漏掉部分亚像素系统偏差。"""
+    from ms_mosaic.band_alignment_qa import (
+        MIN_RESPONSE,
+        MIN_VALID,
+        WINDOW,
+        _phase_shift,
+        _structure_ok,
+        _valid_fraction,
+        _window_origins,
+    )
+
+    width, height = size
+    rows, cols = _grid_shape(size)
+    dx = np.full((rows, cols), np.nan, np.float32)
+    dy = np.full((rows, cols), np.nan, np.float32)
+    left = np.nan_to_num(np.asarray(reference, np.float32), nan=0.0)
+    right = np.nan_to_num(np.asarray(image, np.float32), nan=0.0)
+    if left.ndim != 2 or right.shape != left.shape:
+        return None
+    win = WINDOW if min(height, width) >= WINDOW else min(height, width)
+    if win < 64:
+        return None
+    samples = [[[] for _ in range(cols)] for _ in range(rows)]
+    used = 0
+    for x, y in _window_origins(height, width, win):
+        wa = left[y : y + win, x : x + win]
+        wb = right[y : y + win, x : x + win]
+        if _valid_fraction(wa) < MIN_VALID or _valid_fraction(wb) < MIN_VALID:
+            continue
+        if not _structure_ok(wa) or not _structure_ok(wb):
+            continue
+        sx, sy, response = _phase_shift(wa, wb)
+        if response < MIN_RESPONSE:
+            continue
+        mag = float(np.hypot(sx, sy))
+        if mag < 0.20 or mag > CLUSTER_MAX_SHIFT_PX:
+            continue
+        col = min(cols - 1, max(0, int((x + win / 2.0) / max(width, 1) * cols)))
+        row = min(rows - 1, max(0, int((y + win / 2.0) / max(height, 1) * rows)))
+        samples[row][col].append((sx, sy))
+    for row in range(rows):
+        for col in range(cols):
+            items = samples[row][col]
+            if not items:
+                continue
+            med = np.median(np.asarray(items, float), axis=0)
+            dx[row, col] = -float(med[0])
+            dy[row, col] = -float(med[1])
+            used += 1
+    if used < CLUSTER_MIN_CELLS:
+        return None
+    dx = _fill_nearby(dx)
+    dy = _fill_nearby(dy)
+    dx, dy = _cap_shift(dx, dy, CLUSTER_MAX_SHIFT_PX)
+    dx, dy = _limit_gradient(dx, dy)
+    dx, dy = _cap_shift(dx, dy, CLUSTER_MAX_SHIFT_PX)
+    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": CLUSTER_MAX_SHIFT_PX}
+
+
+def _official_move_ok(images, corrected, group, ref, anchor, size, keep_passers=True) -> bool:
+    band = group[0]
+    before = _phase_pair_p95(images[anchor], images[band], size)
+    after = _phase_pair_p95(corrected[anchor], corrected[band], size)
+    if before is None or after is None or after > before - 0.03:
+        return False
+    for item in group:
+        vs_before = _phase_pair_p95(images[ref], images[item], size)
+        vs_after = _phase_pair_p95(images[ref], corrected[item], size)
+        if vs_before is None or vs_after is None:
+            continue
+        if keep_passers and vs_before <= 0.50 and vs_after > 0.50:
+            return False
+        if vs_after > vs_before + 0.08:
+            return False
+    for left, right in zip(group, group[1:]):
+        pair_before = _phase_pair_p95(images[left], images[right], size)
+        pair_after = _phase_pair_p95(corrected[left], corrected[right], size)
+        if pair_before is None or pair_after is None:
+            continue
+        if pair_after > 0.50 and pair_after > pair_before:
+            return False
+    return True
+
+
+def _official_try_move(images, ref, anchor, band, size, store, keep_passers=True) -> bool:
+    grid = _official_band_grid(images[anchor], images[band], size)
+    if grid is None:
+        return False
+    groups = []
+    cluster = _aligned_cluster_away(band, images, ref, size)
+    if cluster:
+        groups.append(cluster)
+    if [band] not in groups:
+        groups.append([band])
+    for group in groups:
+        for candidate in (grid, _smooth_grid(grid)):
+            corrected = dict(images)
+            for item in group:
+                corrected[item] = apply_residual(images[item], candidate)
+            if _official_move_ok(images, corrected, group, ref, anchor, size, keep_passers=keep_passers):
+                _store_group(images, group, candidate, store)
+                return True
+    return False
+
+
+def _official_over_reference(images: dict, ref: str, size: tuple[int, int], store) -> None:
+    """96 像素格子之后仍超过参考验收的波段，改用正式 384 窗口继续收。"""
+    from ms_mosaic.band_registry import wavelength_nm
+
+    names = [band for band in images if band != ref and wavelength_nm(band) is not None]
+    names = sorted(names, key=lambda band: abs((wavelength_nm(band) or 0) - (wavelength_nm(ref) or 0)))
+    for band in names:
+        before = _phase_pair_p95(images[ref], images[band], size)
+        if before is None or before <= 0.50:
+            continue
+        _official_try_move(images, ref, ref, band, size, store)
+
+
+def _official_pairs(images: dict, ref: str) -> list[tuple[str, str]]:
+    names = _wavelength_names(images, ref)
+    pairs = [(band, ref) for band in names if band != ref and band in images]
+    pairs.extend((right, left) for left, right in zip(names, names[1:]) if left in images and right in images)
+    return pairs
+
+
+def _official_final_ok(before: dict, after: dict, ref: str, size: tuple[int, int]) -> bool:
+    """正式窗口纠正结束后，已合格比较不能被重新拉超，超标比较也不能变得更差。"""
+    for left, right in _official_pairs(after, ref):
+        prev = _phase_pair_p95(before[left], before[right], size)
+        now = _phase_pair_p95(after[left], after[right], size)
+        if prev is None or now is None:
+            continue
+        if now > 0.50 and now > prev:
+            return False
+        if prev <= 0.50 and now > 0.50:
+            return False
+    return True
+
+
+def _official_restore_adjacent(images: dict, ref: str, size: tuple[int, int], store) -> None:
+    """正式窗口纠正后，把仍超标的光谱邻对收回来。"""
+    from ms_mosaic.band_registry import wavelength_nm
+
+    names = _wavelength_names(images, ref)
+    for left, right in zip(names, names[1:]):
+        if left == ref or right == ref or left not in images or right not in images:
+            continue
+        pair = _phase_pair_p95(images[left], images[right], size)
+        if pair is None or pair <= 0.50:
+            continue
+        left_ref = _phase_pair_p95(images[ref], images[left], size)
+        right_ref = _phase_pair_p95(images[ref], images[right], size)
+        if (wavelength_nm(left) or 0) < (wavelength_nm(right) or 0):
+            near, far = left, right
+            near_ref, far_ref = left_ref, right_ref
+        else:
+            near, far = right, left
+            near_ref, far_ref = right_ref, left_ref
+        if near_ref is not None and far_ref is not None and far_ref + 0.02 < near_ref:
+            anchor, band = far, near
+        else:
+            anchor, band = near, far
+        _official_try_move(images, ref, anchor, band, size, store, keep_passers=False)
+
+
+def _pair_p95(a: np.ndarray, b: np.ndarray, size: tuple[int, int]) -> float | None:
+    width, height = size
+    values = []
+    for v in range(CLUSTER_HALF_PX, height - CLUSTER_HALF_PX, 96):
+        for u in range(CLUSTER_HALF_PX, width - CLUSTER_HALF_PX, 96):
+            item = _cluster_measure(
+                a[max(v - 128, 0) : min(v + 128, height), max(u - 128, 0) : min(u + 128, width)],
+                b[max(v - 128, 0) : min(v + 128, height), max(u - 128, 0) : min(u + 128, width)],
+            )
+            if item is not None:
+                values.append(float(np.hypot(item[0], item[1])))
+    if len(values) < 3:
+        return None
+    return float(np.percentile(values, 95))
+
+
+def _cluster_accept(reference, warped_bands, ref, group, grid, size) -> bool:
+    from ms_mosaic.band_registry import wavelength_nm
+
+    corrected = {band: apply_residual(warped_bands[band], grid) for band in group}
+    for band in group:
+        before = _phase_pair_p95(reference, warped_bands[band], size)
+        after = _phase_pair_p95(reference, corrected[band], size)
+        if before is not None and after is not None and after > before + 0.08:
+            return False
+    for left, right in zip(group, group[1:]):
+        before = _phase_pair_p95(warped_bands[left], warped_bands[right], size)
+        after = _phase_pair_p95(corrected[left], corrected[right], size)
+        if before is not None and after is not None and after > before + 0.05:
+            return False
+    names = [band for band in warped_bands if band != ref and wavelength_nm(band) is not None]
+    names.append(ref)
+    names = sorted(set(names), key=lambda band: (wavelength_nm(band) or 0, band))
+    group_set = set(group)
+    for band in group:
+        idx = names.index(band)
+        for nb in (names[idx - 1] if idx else None, names[idx + 1] if idx + 1 < len(names) else None):
+            if nb is None or nb in group_set or nb not in warped_bands:
+                continue
+            before = _phase_pair_p95(warped_bands[band], warped_bands[nb], size)
+            after = _phase_pair_p95(corrected[band], warped_bands[nb], size)
+            if before is not None and after is not None and after > before + 0.05:
+                return False
+    return True
+
+
+def apply_residual(arr: np.ndarray, grid: dict | None) -> np.ndarray:
+    """把已变换到目标像方的影像按残差场重采样。"""
+    import cv2
+
+    if grid is None:
+        return arr
+    data = np.asarray(arr)
+    squeezed = False
+    if data.ndim == 2:
+        data = data[None, :, :]
+        squeezed = True
+    _, h, w = data.shape
+    grid_x, grid_y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    dx = cv2.resize(np.asarray(grid["dx"], np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+    dy = cv2.resize(np.asarray(grid["dy"], np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+    dx, dy = _cap_shift(dx, dy, float(grid.get("max_shift") or MAX_SHIFT_PX))
+    # 残差 = 目标点 - 全局单应投影点。目标像方内容目前落在 目标点-残差，取样时减回去。
+    map_x = grid_x - dx
+    map_y = grid_y - dy
+    out = np.empty_like(data, dtype=np.float32)
+    for i in range(data.shape[0]):
+        out[i] = cv2.remap(
+            data[i].astype(np.float32),
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=float("nan"),
+        )
+    return out[0] if squeezed else out
+
+
+def _grid_shape(size: tuple[int, int]) -> tuple[int, int]:
+    w, h = size
+    cols = max(MIN_GRID_COLS, int(round(w / float(GRID_CELL_PX))))
+    rows = max(MIN_GRID_ROWS, int(round(h / float(GRID_CELL_PX))))
+    return rows, cols
+
+
+def _fit_grid(proj: np.ndarray, residual: np.ndarray, size: tuple[int, int]) -> dict | None:
+    w, h = size
+    rows_n, cols_n = _grid_shape(size)
+    dx = np.full((rows_n, cols_n), np.nan, np.float32)
+    dy = np.full((rows_n, cols_n), np.nan, np.float32)
+    xs = np.clip((proj[:, 0] / max(w, 1) * cols_n).astype(int), 0, cols_n - 1)
+    ys = np.clip((proj[:, 1] / max(h, 1) * rows_n).astype(int), 0, rows_n - 1)
+    for row in range(rows_n):
+        for col in range(cols_n):
+            sel = (xs == col) & (ys == row)
+            if int(sel.sum()) < 2:
+                continue
+            dx[row, col] = float(np.median(residual[sel, 0]))
+            dy[row, col] = float(np.median(residual[sel, 1]))
+    if int(np.isfinite(dx).sum()) < 6:
+        return None
+    dx = _fill_nearby(dx)
+    dy = _fill_nearby(dy)
+    dx, dy = _cap_shift(dx, dy, MAX_SHIFT_PX)
+    dx, dy = _limit_gradient(dx, dy)
+    dx, dy = _cap_shift(dx, dy, MAX_SHIFT_PX)
+    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": MAX_SHIFT_PX}
+
+
+def _fill_nearby(values: np.ndarray) -> np.ndarray:
+    """只向相邻网格补值，远处没有控制点的格子保持 0，避免无约束外推。"""
+    from scipy.ndimage import gaussian_filter
+
+    filled = np.array(values, np.float32)
+    missing = ~np.isfinite(filled)
+    if missing.any() and (~missing).any():
+        next_vals = filled.copy()
+        rows, cols = filled.shape
+        for row in range(rows):
+            for col in range(cols):
+                if np.isfinite(filled[row, col]):
+                    continue
+                samples = []
+                for dr in (-1, 0, 1):
+                    for dc in (-1, 0, 1):
+                        rr, cc = row + dr, col + dc
+                        if 0 <= rr < rows and 0 <= cc < cols and np.isfinite(filled[rr, cc]):
+                            samples.append(filled[rr, cc])
+                if samples:
+                    next_vals[row, col] = float(np.median(samples))
+        filled = next_vals
+    filled[~np.isfinite(filled)] = 0.0
+    return gaussian_filter(filled, 0.8, mode="nearest")
+
+
+def _cap_shift(dx: np.ndarray, dy: np.ndarray, max_shift: float) -> tuple[np.ndarray, np.ndarray]:
+    mag = np.hypot(dx, dy)
+    scale = np.maximum(mag / max(max_shift, 1e-6), 1.0)
+    return dx / scale, dy / scale
+
+
+def _limit_gradient(dx: np.ndarray, dy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    out_x = dx.copy()
+    out_y = dy.copy()
+    for row in range(dx.shape[0]):
+        for col in range(dx.shape[1]):
+            neighbors = []
+            if col:
+                neighbors.append((out_x[row, col - 1], out_y[row, col - 1]))
+            if row:
+                neighbors.append((out_x[row - 1, col], out_y[row - 1, col]))
+            if not neighbors:
+                continue
+            mx = float(np.mean([item[0] for item in neighbors]))
+            my = float(np.mean([item[1] for item in neighbors]))
+            delta = float(np.hypot(out_x[row, col] - mx, out_y[row, col] - my))
+            if delta > MAX_NEIGHBOR_DELTA_PX:
+                scale = MAX_NEIGHBOR_DELTA_PX / delta
+                out_x[row, col] = mx + (out_x[row, col] - mx) * scale
+                out_y[row, col] = my + (out_y[row, col] - my) * scale
+    return out_x, out_y
+
+
+def _measure_shift(reference: np.ndarray, warped: np.ndarray) -> tuple[float, float] | None:
+    """返回 warped 相对 reference 的局部平移。方向不一致或响应不足时放弃。"""
+    import cv2
+
+    a = np.nan_to_num(np.asarray(reference, np.float32), nan=0.0)
+    b = np.nan_to_num(np.asarray(warped, np.float32), nan=0.0)
+    if a.size < 64 or b.shape != a.shape or float(a.std()) < 1.0 or float(b.std()) < 1.0:
+        return None
+    ga = cv2.magnitude(cv2.Sobel(a, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(a, cv2.CV_32F, 0, 1, ksize=3))
+    gb = cv2.magnitude(cv2.Sobel(b, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(b, cv2.CV_32F, 0, 1, ksize=3))
+    window = cv2.createHanningWindow((ga.shape[1], ga.shape[0]), cv2.CV_32F)
+    (dx, dy), response = cv2.phaseCorrelate(ga - float(ga.mean()), gb - float(gb.mean()), window)
+    if float(response) < MIN_CORR_RESPONSE:
+        return None
+    margin = CORR_NCC_RADIUS + 8
+    if ga.shape[0] <= 2 * margin or ga.shape[1] <= 2 * margin:
+        return None
+    template = ga[margin : ga.shape[0] - margin, margin : ga.shape[1] - margin]
+    if float(template.std()) < 1e-6:
+        return None
+    result = cv2.matchTemplate(gb, template, cv2.TM_CCOEFF_NORMED)
+    _, score, _, loc = cv2.minMaxLoc(result)
+    ndx = float(loc[0] - margin)
+    ndy = float(loc[1] - margin)
+    if float(score) < MIN_CORR_NCC:
+        return None
+    if abs(float(dx) - ndx) > 1.5 or abs(float(dy) - ndy) > 1.5:
+        return None
+    shift = 0.5 * (float(np.hypot(dx, dy)) + float(np.hypot(ndx, ndy)))
+    if shift > MAX_CORR_SHIFT_PX:
+        return None
+    if shift > MAX_SHIFT_PX and (float(score) < MIN_LARGE_CORR_NCC or float(response) < MIN_LARGE_CORR_RESPONSE):
+        return None
+    return 0.5 * (float(dx) + ndx), 0.5 * (float(dy) + ndy)
+
+
+def _local_shift(reference: np.ndarray, warped: np.ndarray) -> tuple[float, float] | None:
+    item = _measure_shift(reference, warped)
+    if item is None:
+        return None
+    if float(np.hypot(item[0], item[1])) < MIN_CORR_SHIFT_PX:
+        return None
+    return item
+
+
+def _sample_remaining(reference: np.ndarray, warped: np.ndarray, size: tuple[int, int]) -> list[float]:
+    width, height = size
+    values = []
+    for v in range(96, height - 96, 64):
+        for u in range(96, width - 96, 64):
+            item = _measure_shift(
+                reference[max(v - 128, 0) : min(v + 128, height), max(u - 128, 0) : min(u + 128, width)],
+                warped[max(v - 128, 0) : min(v + 128, height), max(u - 128, 0) : min(u + 128, width)],
+            )
+            if item is not None:
+                values.append(float(np.hypot(item[0], item[1])))
+    return values
+
+
+def _smooth_consistent(dx: np.ndarray, dy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """按邻域中位平滑残差。成片一致的大位移保持不变，避免扫描顺序把整块压小。"""
+    out_x = np.asarray(dx, np.float32).copy()
+    out_y = np.asarray(dy, np.float32).copy()
+    rows, cols = out_x.shape
+    for _ in range(2):
+        next_x = out_x.copy()
+        next_y = out_y.copy()
+        for row in range(rows):
+            for col in range(cols):
+                samples_x = [float(out_x[row, col])]
+                samples_y = [float(out_y[row, col])]
+                current = float(np.hypot(out_x[row, col], out_y[row, col]))
+                for rr, cc in ((row - 1, col), (row + 1, col), (row, col - 1), (row, col + 1)):
+                    if 0 <= rr < rows and 0 <= cc < cols:
+                        # 已对齐的近零邻居不能把成片大位移拉回去。
+                        if current >= MIN_CORR_SHIFT_PX and float(np.hypot(out_x[rr, cc], out_y[rr, cc])) < MIN_CORR_SHIFT_PX:
+                            continue
+                        samples_x.append(float(out_x[rr, cc]))
+                        samples_y.append(float(out_y[rr, cc]))
+                mx = float(np.median(samples_x))
+                my = float(np.median(samples_y))
+                delta = float(np.hypot(out_x[row, col] - mx, out_y[row, col] - my))
+                if delta > MAX_NEIGHBOR_DELTA_PX:
+                    scale = MAX_NEIGHBOR_DELTA_PX / delta
+                    next_x[row, col] = mx + (out_x[row, col] - mx) * scale
+                    next_y[row, col] = my + (out_y[row, col] - my) * scale
+        out_x, out_y = next_x, next_y
+    return out_x, out_y
+
+
+def _fill_supported(dx: np.ndarray, dy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """只把与邻近可靠格子一致的空洞补上，远处保持 0。"""
+    out_x = np.nan_to_num(dx, nan=0.0)
+    out_y = np.nan_to_num(dy, nan=0.0)
+    rows, cols = dx.shape
+    for row in range(rows):
+        for col in range(cols):
+            if np.isfinite(dx[row, col]):
+                continue
+            samples = []
+            for rr in range(max(row - 1, 0), min(row + 2, rows)):
+                for cc in range(max(col - 1, 0), min(col + 2, cols)):
+                    if np.isfinite(dx[rr, cc]):
+                        samples.append((float(dx[rr, cc]), float(dy[rr, cc])))
+            if len(samples) < 2:
+                continue
+            mx = float(np.median([item[0] for item in samples]))
+            my = float(np.median([item[1] for item in samples]))
+            if float(np.hypot(mx, my)) < MIN_CORR_SHIFT_PX:
+                continue
+            if max(float(np.hypot(item[0] - mx, item[1] - my)) for item in samples) > 3.0:
+                continue
+            out_x[row, col] = mx
+            out_y[row, col] = my
+    return out_x, out_y
+
+
+def _drop_isolated_large(dx: np.ndarray, dy: np.ndarray, used: int) -> tuple[np.ndarray, np.ndarray, int]:
+    """大于常规上限的位移必须有邻近格子支持，避免单窗假峰拉动局部。"""
+    keep_dx = dx.copy()
+    keep_dy = dy.copy()
+    rows, cols = dx.shape
+    for row in range(rows):
+        for col in range(cols):
+            if not np.isfinite(dx[row, col]):
+                continue
+            shift = float(np.hypot(dx[row, col], dy[row, col]))
+            if shift <= MAX_SHIFT_PX:
+                continue
+            supported = False
+            for rr in range(max(row - 1, 0), min(row + 2, rows)):
+                for cc in range(max(col - 1, 0), min(col + 2, cols)):
+                    if rr == row and cc == col:
+                        continue
+                    if not np.isfinite(dx[rr, cc]):
+                        continue
+                    if float(np.hypot(dx[rr, cc] - dx[row, col], dy[rr, cc] - dy[row, col])) <= 3.0:
+                        supported = True
+                        break
+                if supported:
+                    break
+            if not supported:
+                keep_dx[row, col] = np.nan
+                keep_dy[row, col] = np.nan
+                used -= 1
+    return keep_dx, keep_dy, used
+
+
+def _sample_grid(grid: np.ndarray, points: np.ndarray, cols: int, rows: int) -> np.ndarray:
+    xs = np.clip(points[:, 0], 0, cols - 1)
+    ys = np.clip(points[:, 1], 0, rows - 1)
+    x0 = np.floor(xs).astype(int)
+    y0 = np.floor(ys).astype(int)
+    x1 = np.clip(x0 + 1, 0, cols - 1)
+    y1 = np.clip(y0 + 1, 0, rows - 1)
+    wx = xs - x0
+    wy = ys - y0
+    return (
+        grid[y0, x0] * (1 - wx) * (1 - wy)
+        + grid[y0, x1] * wx * (1 - wy)
+        + grid[y1, x0] * (1 - wx) * wy
+        + grid[y1, x1] * wx * wy
+    )

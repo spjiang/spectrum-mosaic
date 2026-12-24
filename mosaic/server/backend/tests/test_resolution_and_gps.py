@@ -72,6 +72,7 @@ def test_scene_profile_uses_image_size_bands_and_track(tmp_path):
     assert info["width"] == 2048
     assert info["height"] == 1536
     assert info["n_color"] == 2
+    assert info["n_shots"] == 2
     assert info["bands"] == ["Color", "550nm", "720nm", "850nm"]
     assert info["n_ms_bands"] == 3
     assert info["span_x_m"] > 2048 * info["native_gsd_m"]

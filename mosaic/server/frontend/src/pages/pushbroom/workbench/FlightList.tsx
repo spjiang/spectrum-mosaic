@@ -3,6 +3,7 @@ import { Button, Empty, Flex, Input, Modal, Progress, Segmented, Table, Tag, Typ
 import type { ColumnsType } from "antd/es/table";
 import { PlusOutlined, ReloadOutlined, SearchOutlined } from "@ant-design/icons";
 import { api, type PushbroomFlightItem, type PushbroomJob } from "../../../api";
+import DirPicker from "../../../components/DirPicker";
 import { ImageInspectModal } from "../../../components/ImageStage";
 import MountTag from "../MountTag";
 import { PB_ACTIVE, PB_STATUS, flightStartText, formatBytes } from "../labels";
@@ -298,11 +299,12 @@ export default function FlightList({
             逐行时间 <code>.hp</code>、白板和暗电流可留在目录中，核对不用。
           </p>
         </div>
-        <Input
+        <DirPicker
+          source="pushbroom"
+          title="选择架次目录"
           placeholder={DEFAULT_FLIGHT_PATH}
           value={manualPath}
-          onChange={(e) => setManualPath(e.target.value)}
-          onPressEnter={() => checkManual()}
+          onChange={setManualPath}
         />
         {manualError.length > 0 && (
           <div style={{ marginTop: 12 }}>

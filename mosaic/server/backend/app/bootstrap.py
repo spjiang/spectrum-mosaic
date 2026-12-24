@@ -412,6 +412,10 @@ def bootstrap(db: Session, settings: Settings) -> None:
     _ensure_sql_named(db, "034_pushbroom_process_schemes.sql")
     _ensure_sql_named(db, "035_pushbroom_scheme_seq.sql")
     _ensure_sql_named(db, "036_pushbroom_mount_seq.sql")
+    _ensure_sql_named(db, "037_at_bands_color_default.sql")
+    _ensure_sql_named(db, "038_frame_shot_exclusions.sql")
+    _ensure_sql_named(db, "039_generic_band_help.sql")
+    _ensure_sql_named(db, "040_generic_camera_source_help.sql")
     from app.services.pushbroom_schemes import ensure_builtin_schemes
 
     ensure_builtin_schemes(db)

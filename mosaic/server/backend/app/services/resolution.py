@@ -21,16 +21,13 @@ from app.services.camera_sources import (
     detect_source,
     focal_px_for,
     normalize_source,
+    parse_ms_filename,
     tiff_head,
 )
 
 CALIB_WIDTH_PX = 1440.0
 CALIB_FOCAL_PX = 1508.19
 ORTHO_SCALES = (1, 2, 4)
-_NAME_RE = re.compile(
-    r"^MAX_(\d+)_(Color|(?P<wl>\d+)nm)_(?P<role>[DWRdw])\.(?P<ext>jpg|jpeg|tif|tiff)$",
-    re.IGNORECASE,
-)
 _AGL_RE = re.compile(r"<Camera:AboveGroundAltitude>([^<]+)</Camera:AboveGroundAltitude>")
 _LAT_RE = re.compile(r"<Camera:PositionLatitudeFused>([^<]+)</Camera:PositionLatitudeFused>")
 _LON_RE = re.compile(r"<Camera:PositionLongitudeFused>([^<]+)</Camera:PositionLongitudeFused>")
@@ -143,23 +140,33 @@ def _color_head(path: Path) -> tuple[tuple[int, int] | None, str]:
     return jpeg_size(blob), blob.decode("latin1", errors="ignore")
 
 
-def _list_colors(input_dir: Path, source: str, files: list[Path]) -> tuple[list[Path], set[str]]:
-    """按相机类型挑出 Color 航片与多光谱波段名。"""
+def _list_colors(
+    input_dir: Path, source: str, files: list[Path]
+) -> tuple[list[Path], set[str], int, int]:
+    """按相机类型挑出用于估分辨率的航片、多光谱波段、Color 张数和曝光数。"""
     if source == WAYHO_RGB:
         # worker 只扫输入目录这一层
-        return [p for p in files if p.parent == input_dir and SEQ_NAME_RE.match(p.name)], set()
+        shots = [p for p in files if p.parent == input_dir and SEQ_NAME_RE.match(p.name)]
+        return shots, set(), len(shots), len(shots)
     colors: list[Path] = []
     ms_bands: set[str] = set()
+    ms_files: list[Path] = []
+    shot_ids: set[int] = set()
     for path in files:
-        matched = _NAME_RE.match(path.name)
+        parsed = parse_ms_filename(path.name)
         # 原始 D 和辐射校正 R 都是航片。W 是白板，不进测区统计。
-        if matched is None or matched.group("role").upper() == "W":
+        if parsed is None or parsed[2] == "W":
             continue
-        if matched.group(2).lower() == "color" and matched.group("ext").lower() in {"jpg", "jpeg"}:
+        index, band, _role = parsed
+        shot_ids.add(index)
+        if band == "Color" and path.suffix.lower() in {".jpg", ".jpeg", ".tif", ".tiff"}:
             colors.append(path)
-        elif matched.group("wl"):
-            ms_bands.add(f"{int(matched.group('wl'))}nm")
-    return colors, ms_bands
+        elif band != "Color":
+            ms_bands.add(band)
+            ms_files.append(path)
+    # 没有 Color 时用多光谱航片估分辨率，但 Color 张数仍记 0。
+    samples = colors if colors else ms_files
+    return samples, ms_bands, len(colors), len(shot_ids)
 
 
 def measure_native_gsd(
@@ -182,14 +189,14 @@ def measure_native_gsd(
             source = detect_source(files)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    colors, ms_bands = _list_colors(input_dir, source, files)
+    samples, ms_bands, n_color, n_shots = _list_colors(input_dir, source, files)
 
     values: list[float] = []
     width = height = None
     lats: list[float] = []
     lons: list[float] = []
     focal_px: float | None = None
-    for path in _spread(colors, _POS_CAP):
+    for path in _spread(samples, _POS_CAP):
         try:
             size, text = _color_head(path)
         except OSError:
@@ -207,12 +214,18 @@ def measure_native_gsd(
             lats.append(lat)
             lons.append(lon)
     if not values or width is None or height is None:
-        kind = "Color TIF" if source == WAYHO_RGB else "Color JPG"
+        kind = "Color TIF" if source == WAYHO_RGB else "航片"
         raise HTTPException(400, f"目录里没有带航高的 {kind}，读不出原始分辨率")
     values.sort()
     native = values[len(values) // 2]
     span = _span_m(lats, lons, width, height, native)
-    bands = ["Color", *sorted(ms_bands, key=lambda name: int(name[:-2]))]
+    if source == WAYHO_RGB:
+        bands = ["Color"]
+    else:
+        has_color = any(
+            (parsed := parse_ms_filename(path.name)) is not None and parsed[1] == "Color" for path in files
+        )
+        bands = (["Color"] if has_color else []) + sorted(ms_bands, key=lambda name: int(name[:-2]))
     return {
         "camera_source": source,
         "camera_label": SOURCE_LABELS[source],
@@ -221,8 +234,9 @@ def measure_native_gsd(
         "resolution_after_at": resolution_after_at(source),
         "native_gsd_m": native,
         "n_samples": len(values),
-        "n_color_seen": len(colors),
-        "n_color": len(colors),
+        "n_color_seen": n_color,
+        "n_color": n_color,
+        "n_shots": n_shots,
         "width": width,
         "height": height,
         "bands": bands,

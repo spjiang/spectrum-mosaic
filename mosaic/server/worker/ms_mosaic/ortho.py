@@ -63,10 +63,20 @@ class WarpedStack:
 
 
 class NativeImageCache:
-    """读取原始位深、原始波段数的影像。RGB 为 3 波段 uint8，多光谱为单波段 uint16。"""
+    """读取原始位深、原始波段数的影像。RGB 为 3 波段 uint8，多光谱为单波段 uint16。
 
-    def __init__(self, paths: dict[int, Path], *, limit: int = 24) -> None:
+    warps 给出某张影像到 Color 像方的单应和像幅，读入后先变换过去（float32，像幅外 nan）。
+    """
+
+    def __init__(
+        self,
+        paths: dict[int, Path],
+        *,
+        limit: int = 24,
+        warps: dict[int, tuple] | None = None,
+    ) -> None:
         self._paths = paths
+        self._warps = warps or {}
         self._cache: dict[int, np.ndarray] = {}
         self._order: list[int] = []
         self._limit = limit
@@ -82,6 +92,11 @@ class NativeImageCache:
             arr = arr[None, :, :]
         else:
             arr = np.ascontiguousarray(np.moveaxis(arr, -1, 0))
+        warp = self._warps.get(index)
+        if warp is not None:
+            from ms_mosaic.band_align import warp_to_color
+
+            arr = warp_to_color(arr, *warp)
         # 保持原始位深缓存：双线性采样里 uint8/uint16 与 float32 系数相乘即提升为
         # float32，结果逐位相同；Color 缓存占用是转 float32 的 1/4。
         self._cache[index] = arr

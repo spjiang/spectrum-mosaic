@@ -624,6 +624,95 @@ def complete_dsm_coverage(
     return out
 
 
+def classify_dsm_reuse(path: Path) -> str:
+    """区分本系统已交付 DSM 与外部导入 DSM。
+
+    文件名为 DSM.tif 的成果视为本系统已处理产品，走可信复用。
+    其他文件名按外部 DSM 处理，避免把未质检高程当成已完成成果。
+    """
+    name = Path(path).name.upper()
+    if name in {"DSM.TIF", "DSM.TIFF"}:
+        return "trusted"
+    return "external"
+
+
+def load_reused_dsm(
+    path: Path,
+    *,
+    trusted: bool | None = None,
+    coverage: np.ndarray | None = None,
+    ref_z: np.ndarray | None = None,
+    max_fill_gap_m: float | None = MAX_FILL_GAP_M,
+    margin_lo_m: float | None = None,
+    margin_hi_m: float | None = None,
+    min_half_span_m: float | None = None,
+) -> tuple[Dsm, dict]:
+    """读取复用 DSM。
+
+    可信复用只读取已有高程和掩膜，不再去尖、平滑或重填。
+    外部 DSM 的必要修复只作用在计算副本上，不改原始文件。
+    """
+    import rasterio
+
+    src = Path(path).expanduser().resolve()
+    mode = classify_dsm_reuse(src) if trusted is None else ("trusted" if trusted else "external")
+    with rasterio.open(src) as ds:
+        z = ds.read(1).astype(np.float64)
+        if ds.nodata is not None:
+            z = np.where(z == ds.nodata, np.nan, z)
+        if ds.crs is None:
+            raise ValueError(f"复用 DSM 缺少坐标系：{src}")
+        grid = Grid(ds.transform, ds.width, ds.height, str(ds.crs))
+    source = z.copy()
+    if mode == "trusted":
+        out = source
+    else:
+        if coverage is None:
+            coverage = np.isfinite(source)
+        out = complete_dsm_coverage(
+            source,
+            grid,
+            coverage,
+            max_fill_gap_m=max_fill_gap_m,
+            clip_to_coverage=True,
+            ref_z=ref_z,
+            margin_lo_m=margin_lo_m,
+            margin_hi_m=margin_hi_m,
+            min_half_span_m=min_half_span_m,
+        )
+    src_valid = np.isfinite(source)
+    out_valid = np.isfinite(out)
+    both = src_valid & out_valid
+    changed = int(np.count_nonzero(both & (np.abs(out - source) > 0.01)))
+    mask_changed = int(np.count_nonzero(src_valid != out_valid))
+    valid = out_valid
+    stats = {
+        "gsd": grid.gsd,
+        "width": grid.width,
+        "height": grid.height,
+        "n_valid": int(valid.sum()),
+        "fill_ratio": float(valid.mean()) if valid.size else 0.0,
+        "z_min": float(np.nanmin(out)) if valid.any() else float("nan"),
+        "z_median": float(np.nanmedian(out)) if valid.any() else float("nan"),
+        "z_max": float(np.nanmax(out)) if valid.any() else float("nan"),
+        "reused": str(src),
+        "reuse_mode": mode,
+    }
+    quality = {
+        "source": str(src),
+        "mode": mode,
+        "changed_valid_pixels": changed,
+        "mask_changed_pixels": mask_changed,
+        "source_valid_pixels": int(src_valid.sum()),
+        "result_valid_pixels": int(out_valid.sum()),
+        "crs": grid.crs,
+        "width": grid.width,
+        "height": grid.height,
+        "gsd": grid.gsd,
+    }
+    return Dsm(grid, out.astype(np.float32), stats), quality
+
+
 def to_dtm(dsm: Dsm, *, opening_m: float = DTM_OPENING_M) -> Dsm:
     """由 DSM morphological opening 得到 DTM（地面模型）。
 

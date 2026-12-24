@@ -1,0 +1,58 @@
+---
+description: mosaic/server/frontend 下 React 18、TypeScript、Vite、Router 6、Ant Design 5 规范
+globs: ["mosaic/server/frontend/**/*.ts", "mosaic/server/frontend/**/*.tsx", "mosaic/server/frontend/**/*.css"]
+alwaysApply: false
+---
+
+# React 前端规范
+
+## 1. 技术栈与边界
+
+- 前端位于 `mosaic/server/frontend`，使用 React 18、TypeScript、Vite、React Router 6、Ant Design 5。
+- 不改成 Vue 或 Next.js；不擅自新增 Redux、Zustand、其他状态库或 UI 组件库。
+- 请求统一走 `src/api.ts`；不得在页面中另建 Axios/fetch 客户端或绕开统一拦截器。
+- 遵循现有目录、路由、菜单、权限、布局、主题和组件封装。
+
+## 2. 组件与 Hooks
+
+- 使用函数组件和项目现有 Hooks 约定；不要引入 class component。
+- 不直接修改 props 或 state；状态更新保持不可变。
+- Hooks 只能在组件或自定义 Hook 顶层调用，不得放在条件、循环或嵌套函数中。
+- `useEffect` 用于与外部系统同步，不把可由 props/state 直接计算的值再复制进 state。
+- effect 中的事件监听、订阅、定时器、Observer 和请求必须正确清理；处理卸载和请求竞态。
+- 避免 effect 相互触发形成循环；依赖数组必须真实完整，不通过禁用 lint 或忽略依赖掩盖问题。
+- 列表使用稳定且唯一的业务 key，不用可能变化的数组下标。
+- 将可复用逻辑抽取为项目既有风格的自定义 Hook；避免过度拆分和过度抽象。
+
+## 3. 状态、请求与性能
+
+- 区分组件局部 UI 状态与服务端数据状态；沿用项目现有状态管理，不新增状态库。
+- API 请求通过 `src/api.ts`，统一处理 token、错误、超时和响应格式。
+- 明确处理 loading、empty、error、unauthorized、disabled、success 和重复提交。
+- 处理请求竞态、旧响应覆盖新数据、组件卸载后的更新和必要的取消机制。
+- 只有在存在可测量的性能问题或明确稳定引用需求时使用 `memo`、`useMemo`、`useCallback`；不机械包裹所有函数。
+- 大型列表/表格评估分页或虚拟化，沿用项目现有组件和数据接口。
+- 对 Ant Design Table、Form、Modal 等组件，遵循项目已有封装和受控/非受控模式，避免重复维护两份状态。
+- 避免在 render 中进行昂贵计算或创建不必要的大对象；优先改善数据流和组件边界。
+
+## 4. 路由、表单与安全
+
+- 新页面沿用 React Router 6 的现有路由配置、菜单、面包屑和权限机制。
+- 表单使用项目现有 Ant Design Form 规范；前端校验仅改善体验，后端仍是权威校验。
+- 不在前端硬编码密钥、服务端凭证或权限判定依据；隐藏按钮不等于权限控制。
+- 文件上传/下载需处理大小、类型、进度、失败、取消和权限；不要信任文件名和 MIME。
+- 不把未经处理的用户输入直接注入 HTML；避免 `dangerouslySetInnerHTML`，确需使用时必须有可信净化方案。
+- 不随意改变全局主题、Ant Design 配置、CSS reset 或全局样式。
+
+## 5. TypeScript 与样式
+
+- 优先使用明确类型，避免滥用 `any`、类型断言和非空断言；不确定时先核实 API 实际结构。
+- API 类型应与后端 Schema/真实响应一致，不编造字段或枚举。
+- 遵循现有 CSS/LESS/模块化样式方案，不混入新样式体系。
+- 保持键盘可操作、控件有可访问名称、错误提示可感知；不要只用颜色传递状态。
+
+## 6. 验证
+
+- 当前已知前端验证命令只有 `npm run build`；先查看 `package.json`，若脚本有变化再按实际情况执行。
+- 不假设存在 lint、typecheck 或单元测试脚本。
+- 改页面后，在浏览器中检查受影响操作及 loading/empty/error/permission 状态；改 API 时核对前后端字段、状态码和错误处理。

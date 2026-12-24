@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from ms_mosaic.compose import _seam_reference_index, transfer_seam_labels
+from ms_mosaic.compose import _seam_reference_index, labels_from_shot_map, raster_shot_map, transfer_seam_labels
 from ms_mosaic.ortho import WarpedStack
 from ms_mosaic.seamline import optimal_labels
 
@@ -51,8 +51,19 @@ def test_reference_band_prefers_550nm_and_skips_edited():
         ("550nm", {}, ["edited"], dummy),
         ("650nm", {}, [], dummy),
     ]
-    assert _seam_reference_index(prepared) == 2
+    # 550nm 已被人工圈定，剩余波段里选最接近可见光中段的 450nm
+    assert _seam_reference_index(prepared) == 0
     prepared[1] = ("550nm", {}, [], dummy)
+    assert _seam_reference_index(prepared) == 1
+
+
+def test_reference_band_without_550nm_uses_nearest_visible():
+    dummy = _stack([1], np.zeros((1, 1, 1, 1), np.float32), np.ones((1, 1, 1), np.float32))
+    prepared = [
+        ("475nm", {}, [], dummy),
+        ("560nm", {}, [], dummy),
+        ("840nm", {}, [], dummy),
+    ]
     assert _seam_reference_index(prepared) == 1
 
 
@@ -83,3 +94,34 @@ def test_identical_images_keep_the_same_shot_seam():
     assert np.array_equal(moved_shot, ref_shot)
     assert np.array_equal(moved_shot, own_shot)
     assert (moved >= 0).all()
+
+
+def test_labels_from_shot_map_keeps_the_same_shot():
+    shot_map = np.array([[1, 2], [2, 1]], np.int32)
+    scores = np.array(
+        [
+            [[5.0, 1.0], [4.0, 0.2]],
+            [[0.1, 3.0], [0.1, 0.1]],
+        ],
+        np.float32,
+    )
+    stack = _stack([20, 21], np.zeros((2, 1, 2, 2), np.float32), scores)
+    out = labels_from_shot_map(shot_map, stack, {20: 1, 21: 2})
+    assert out.tolist() == [[0, 1], [1, 0]]
+
+
+def test_labels_from_shot_map_fills_missing_shot_with_best_view():
+    shot_map = np.array([[7]], np.int32)
+    scores = np.array([[[0.2]], [[4.0]]], np.float32)
+    stack = _stack([30, 31], np.zeros((2, 1, 1, 1), np.float32), scores)
+    out = labels_from_shot_map(shot_map, stack, {30: 8, 31: 9})
+    assert out.tolist() == [[1]]
+
+
+def test_raster_shot_map_converts_view_labels():
+    class Raster:
+        views = [10, 11]
+        labels = np.array([[0, 1], [-1, 0]], np.int16)
+
+    out = raster_shot_map(Raster(), {10: 3, 11: 8})
+    assert out.tolist() == [[3, 8], [-1, 3]]

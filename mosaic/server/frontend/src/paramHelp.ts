@@ -84,7 +84,7 @@ export const PARAM_HELP: Record<string, ParamHelp> = {
   camera_source: {
     examples: ["auto（推荐）", "max_ms", "wayho_rgb"],
     tips: [
-      "自动识别：文件名是 MAX_<编号>_<波段>_<D/W/R> 的按 MAX 多光谱读；000000.tif 这类序号命名、型号 VEN-* 的按 Wayho RGB 读",
+      "自动识别：MAX_<编号>_<波段>_<D/W/R> 或 <曝光号>_<Color|波长nm> 按多光谱读；000000.tif 这类序号命名、型号 VEN-* 的按 Wayho RGB 读",
       "Wayho 相机 XMP 的俯仰、横滚写 0，按正下视处理",
       "没有绝对高程时相机高取相对航高，DSM 是相对起飞点的高度",
     ],
@@ -111,8 +111,11 @@ export const PARAM_HELP: Record<string, ParamHelp> = {
     off: "无 POS 帧仍会丢弃",
   },
   primary_band: {
-    examples: ["Color"],
-    tips: ["主路径固定 Color，对应 LiMapper 组 0"],
+    examples: ["Color", "560nm"],
+    tips: [
+      "留空时有 Color 用 Color，对应组 0；没有 Color 时用测区波长顺序中的第一个波段",
+      "未参与空三的波段，正射外方位从几何主波段迁出",
+    ],
   },
   workers_at: {
     examples: ["随任务核数"],
@@ -236,14 +239,16 @@ export const PARAM_HELP: Record<string, ParamHelp> = {
     down: "边缘黑洞更多",
   },
   at_bands: {
-    examples: ['["Color","800nm"]', '["Color"]', "留空 → 数据里的全部波段"],
+    examples: ['["Color"]', '["Color","800nm"]', "留空 → 只解 Color"],
     tips: [
-      "留空或保持默认 8 项：每个波段都提特征、匹配、平差",
+      "有 Color 时默认只解 Color，留空也只解 Color",
       "写成 Color 与 800nm：只解这两路，其余波段正射沿用 Color 的外方位",
-      "列表里必须有 Color",
+      "仍提交原来的 8 个名字时，数据里每个波段都提特征、匹配、平差",
+      "测区有 Color 时，空三列表必须包含 Color",
+      "没有 Color 的纯多光谱测区，可只提交实际存在的波段",
     ],
     up: "每多一个波段，空三时间大约按张数增加",
-    down: "少做的波段没有自己的重投影，几何从 Color 迁出",
+    down: "少做的波段没有自己的重投影，几何从几何主波段迁出",
   },
   bands: {
     examples: ['["Color"]', '["Color","450nm","510nm","850nm"]'],

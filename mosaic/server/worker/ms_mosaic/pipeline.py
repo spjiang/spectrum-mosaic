@@ -8,7 +8,8 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from ms_mosaic.compose import ms_worker_mb, render_band, render_ms_bands, write_band_product
+from ms_mosaic.band_graph import pick_reference
+from ms_mosaic.compose import ms_worker_mb, raster_shot_map, render_band, render_ms_bands, write_band_product
 from ms_mosaic.ortho import share_rectification
 from ms_mosaic.memory import release_heap
 from ms_mosaic.parallel import (
@@ -45,8 +46,8 @@ from ms_mosaic.dsm import (
     MAX_FILL_GAP_M,
     aggregate_height_field,
     build_dsm,
-    complete_dsm_coverage,
     flatten_edge_z,
+    load_reused_dsm,
     write_geotiff,
 )
 from ms_mosaic.grid import (
@@ -85,7 +86,7 @@ from ms_mosaic.report import write_report
 from ms_mosaic.report_pdf import write_quality_pdf
 from ms_mosaic.control import ControlState
 from ms_mosaic.progress import NullReporter, ProgressReporter, global_percent_for, stage_index
-from ms_mosaic.scene import PRIMARY_BAND, resolve_wanted, transfer_band
+from ms_mosaic.scene import resolve_wanted, transfer_band
 from ms_mosaic.seamline import SeamConfig
 
 COMMERCIAL_PRODUCTS = "拼图结果"
@@ -228,6 +229,7 @@ def run_mosaic(
     max_tilt_deg: float | None = None,
     drop_white_panel: bool = True,
     require_pos: bool = True,
+    excluded_shot_indexes=None,
     camera_source: str | None = None,
     pixel_size_um: float | None = None,
     sigma_xy_m: float | None = None,
@@ -332,6 +334,7 @@ def run_mosaic(
         max_tilt_deg=max_tilt_deg,
         drop_white_panel=drop_white_panel,
         require_pos=require_pos,
+        excluded_shot_indexes=excluded_shot_indexes,
         sigma_xy_m=sigma_xy_m,
         sigma_z_m=sigma_z_m,
         sigma_attitude_deg=sigma_attitude_deg,
@@ -366,7 +369,14 @@ def run_mosaic(
     log(f"波段 {len(discovered)} 个：{'/'.join(discovered)}")
     if wanted != discovered:
         log(f"本次正射 {len(wanted)} 个：{'/'.join(wanted)}")
-    # 空三可含全部波段影像；密集/足迹仍只用主波段 Color，避免同曝光多镜头重复撑大范围
+    try:
+        from ms_mosaic.band_registry import write_manifest
+
+        manifest_path = write_manifest(extras_dir / "band_manifest.json", discovered)
+        log(f"波段清单已写出 {manifest_path.name}，几何主波段 {block.primary_band()}")
+    except OSError as exc:
+        log(f"波段清单未写出：{exc}")
+    # 空三可含全部波段影像；密集/足迹仍只用几何主波段，避免同曝光多镜头重复撑大范围
     primary_ids = {im.index for im in block.primary()}
     dense_poses = {i: p for i, p in sparse.poses.items() if i in primary_ids}
     dense_paths = {i: sparse.image_paths[i] for i in dense_poses if i in sparse.image_paths}
@@ -429,49 +439,43 @@ def run_mosaic(
         log(f"验收参考仅用于比对：{ref_dir}")
     field = None
     if reuse_dsm is not None:
-        import rasterio
-
         enter("S3_dense", f"复用 DSM {reuse_dsm}")
         src = Path(reuse_dsm).expanduser().resolve()
-        with rasterio.open(src) as ds:
-            z = ds.read(1).astype(np.float64)
-            if ds.nodata is not None:
-                z = np.where(z == ds.nodata, np.nan, z)
-            grid = Grid(ds.transform, ds.width, ds.height, str(ds.crs))
+        coverage = None
+        dsm, reuse_quality = load_reused_dsm(src, trusted=None)
+        grid = dsm.grid
         coverage = smooth_coverage_mask(
             coverage_from_footprints(grid, cams, dense_poses, ground_z), grid.gsd
         )
         if trim > 0:
             coverage = erode_coverage(coverage, grid.gsd, trim)
-        z = complete_dsm_coverage(
-            z,
-            grid,
-            coverage,
-            max_fill_gap_m=fill_gap,
-            clip_to_coverage=True,
-            ref_z=pts[:, 2],
-            margin_lo_m=terrain_margin_lo_m,
-            margin_hi_m=terrain_margin_hi_m,
-            min_half_span_m=terrain_min_half_span_m,
-        )
-        valid = np.isfinite(z)
-        dsm = Dsm(
-            grid,
-            z.astype(np.float32),
-            {
-                "gsd": grid.gsd,
-                "width": grid.width,
-                "height": grid.height,
-                "n_valid": int(valid.sum()),
-                "fill_ratio": float(valid.mean()),
-                "z_min": float(np.nanmin(z)) if valid.any() else float("nan"),
-                "z_median": float(np.nanmedian(z)) if valid.any() else float("nan"),
-                "z_max": float(np.nanmax(z)) if valid.any() else float("nan"),
-                "reused": str(src),
-            },
-        )
+        if reuse_quality["mode"] != "trusted":
+            dsm, reuse_quality = load_reused_dsm(
+                src,
+                trusted=False,
+                coverage=coverage,
+                ref_z=pts[:, 2],
+                max_fill_gap_m=fill_gap,
+                margin_lo_m=terrain_margin_lo_m,
+                margin_hi_m=terrain_margin_hi_m,
+                min_half_span_m=terrain_min_half_span_m,
+            )
+        extras_dir.mkdir(parents=True, exist_ok=True)
+        reuse_path = extras_dir / "dsm_reuse_quality.json"
+        try:
+            import json
+
+            reuse_path.write_text(json.dumps(reuse_quality, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
         timings["dense"] = 0.0
-        log(f"复用 DSM {src}，足迹补洞后有效 {dsm.stats['fill_ratio']:.3f}")
+        if reuse_quality["mode"] == "trusted":
+            log(
+                f"复用 DSM {src}，按可信成果原样读取，有效 {dsm.stats['fill_ratio']:.3f}，"
+                f"高程变化 {reuse_quality['changed_valid_pixels']}，掩膜变化 {reuse_quality['mask_changed_pixels']}"
+            )
+        else:
+            log(f"复用外部 DSM {src}，仅在计算副本上处理，有效 {dsm.stats['fill_ratio']:.3f}")
         reporter.stage_done("S3_dense", 0.0)
     else:
         enter("S3_dense", "密集匹配")
@@ -580,20 +584,52 @@ def run_mosaic(
     seam_edits = load_seam_edits(seam_edit_path, ortho_grid) if seam_edit_path else []
     if seam_edits:
         log(f"拼接线按图上圈定的 {len(seam_edits)} 块锁定来源影像，其余仍由图割决定")
-    color_to_shot = {im.index: im.shot_index for im in block.by_band(PRIMARY_BAND)}
+    geometry_primary = block.primary_band()
+    color_to_shot = {im.index: im.shot_index for im in block.by_band(geometry_primary)}
 
     def _edits_for(band: str):
-        if not seam_edits or band == PRIMARY_BAND:
+        if not seam_edits or band == geometry_primary:
             return seam_edits
         shot_to_image = {im.shot_index: im.index for im in block.by_band(band)}
         return translate_edits(seam_edits, color_to_shot, shot_to_image)
 
-    def _run_band(band: str, band_workers: int | None, per_worker_mb: int | None = None):
-        cameras, poses, paths = transfer_band(block, at.cameras, at.poses, band)
+    align = None
+    if geometry_primary in block.cameras and any(b != geometry_primary for b in wanted):
+        from ms_mosaic.band_align import align_block
+
+        align = align_block(
+            block,
+            workers=at_workers,
+            cache_path=cache_dir / "band_align.json",
+            feature_cache_dir=cache_dir,
+            max_features=max_features,
+            log=log,
+        )
+
+    def _band_geometry(band: str):
+        """该波段的内参、外方位、影像路径和到几何主波段像方的单应（未配准为 None）。"""
+        aligned = align is not None and band != geometry_primary and band in align.rig
+        cameras, poses, paths = transfer_band(block, at.cameras, at.poses, band, aligned=aligned)
+        if not aligned:
+            return cameras, poses, paths, None
+        warps = align.for_band(poses)
+        cameras = {i: c for i, c in cameras.items() if i in warps}
+        poses = {i: p for i, p in poses.items() if i in warps}
+        paths = {i: p for i, p in paths.items() if i in warps}
+        return cameras, poses, paths, warps
+
+    def _run_band(
+        band: str,
+        band_workers: int | None,
+        per_worker_mb: int | None = None,
+        shot_labels=None,
+    ):
+        cameras, poses, paths, warps = _band_geometry(band)
         if not poses:
             log(f"跳过 {band}：没有对应的空三外方位")
             return None
         log(f"=== 正射 {group_name(band, discovered)} ({band})  {len(poses)} 张 ===")
+        shot_of = {im.index: im.shot_index for im in block.by_band(band) if im.index in poses}
         raster = render_band(
             ortho_grid,
             ortho_z,
@@ -609,6 +645,9 @@ def run_mosaic(
             seam_edits=_edits_for(band),
             bands_order=discovered,
             per_worker_mb=per_worker_mb,
+            warps=warps,
+            shot_of=shot_of,
+            shot_labels=shot_labels,
         )
         if band == RGB_BAND and ref_dir is not None and (radiometric_normalize or match_reference_color):
             # 全局仿射辐射归一化：只改档位，不动纹理与局部对比。自研输出忠实于
@@ -643,7 +682,7 @@ def run_mosaic(
     def _publish_band(band: str, raster, out_path) -> None:
         files["bands"][band] = str(out_path)
         log(f"已写出 {out_path.name}（{band} 完成）")
-        keep = band == RGB_BAND or band == PRIMARY_BAND
+        keep = band == RGB_BAND or band == geometry_primary
         if keep:
             files["rgb"] = str(out_path)
             nonlocal rgb_raster
@@ -664,36 +703,52 @@ def run_mosaic(
     rgb_bands = [b for b in wanted if b == RGB_BAND]
     ms_bands = [b for b in wanted if b != RGB_BAND]
     ms_cam = next((block.cameras[b] for b in ms_bands if b in block.cameras), None)
+    # 配准过的多光谱在缓存里是 float32
+    ms_px_bytes = 4 if align is not None else 2
     tile_n = resolve_workers(
         ortho_workers,
-        per_worker_mb=tile_worker_mb(ms_cam.width * ms_cam.height * 2) if ms_cam is not None else None,
+        per_worker_mb=tile_worker_mb(ms_cam.width * ms_cam.height * ms_px_bytes) if ms_cam is not None else None,
     )
-    for band in rgb_bands:
-        got = _run_band(band, ortho_workers)
-        if got:
-            _commit_band(*got)
-    if rgb_raster is not None:
-        rgb_raster.evict()
-        release_heap()
-        log("彩色正射累加器页已退回，留给多光谱计算")
     ms_specs = []
+    ms_warps: dict[str, dict] = {}
     for band in ms_bands:
-        cameras, poses, paths = transfer_band(block, at.cameras, at.poses, band)
+        cameras, poses, paths, warps = _band_geometry(band)
         if not poses:
             log(f"跳过 {band}：没有对应的空三外方位")
             continue
         shot_of = {im.index: im.shot_index for im in block.by_band(band) if im.index in poses}
         ms_specs.append((band, cameras, poses, paths, shot_of))
+        if warps:
+            ms_warps[band] = warps
     groups = [(c, p, s) for _, c, p, _, s in ms_specs]
     # 几何共用与是否开 GPU 无关：GPU 正射没有 geom_cache，关掉共用会让每个波段
     # 各算一遍投影/遮挡。S810 的 7 个波段因此会从约 80 分钟回到数小时。
     share = len(ms_specs) > 1 and share_rectification(groups)
+    shot_labels = None
+    color_follow = bool(rgb_bands) and not _edits_for(RGB_BAND)
+
+    def _ms_seam_reference(names: list[str]) -> str | None:
+        usable = [name for name in names if not _edits_for(name)]
+        if not usable:
+            return None
+        try:
+            return pick_reference(usable)
+        except ValueError:
+            return usable[len(usable) // 2]
+
+    def _capture_shot_labels(band: str, raster, shot_of: dict):
+        nonlocal shot_labels
+        if not color_follow or raster is None:
+            return
+        shot_labels = raster_shot_map(raster, shot_of)
+        log(f"Color 正射沿用 {band} 的来源曝光")
+
     if share:
         names = [name for name, *_ in ms_specs]
         share_n = resolve_workers(
             ortho_workers,
             per_worker_mb=(
-                ms_worker_mb(ms_cam.width * ms_cam.height * 2, len(ms_specs))
+                ms_worker_mb(ms_cam.width * ms_cam.height * ms_px_bytes, len(ms_specs))
                 if ms_cam is not None
                 else None
             ),
@@ -713,10 +768,15 @@ def run_mosaic(
             log=log,
             seam_cfg=seam_cfg,
             seam_edits_by_band={name: _edits_for(name) for name in names},
+            warps_by_band=ms_warps,
         )
         # 这些波段在同一轮块循环里算完。先记下计算耗时，再逐波段写出，
         # 避免界面把整段计算记到第一个写出的波段上。
         log(f"多光谱正射计算完成，{time.time() - t_share:.1f}s")
+        ref = _ms_seam_reference(list(rasters))
+        if ref is not None and ref in rasters:
+            shot_of = next(item[4] for item in ms_specs if item[0] == ref)
+            _capture_shot_labels(ref, rasters[ref], shot_of)
         pending = list(rasters.items())
         try:
             if len(pending) <= 1:
@@ -762,7 +822,7 @@ def run_mosaic(
             # 单进程估计放大，并留出一个波段写出整幅的内存。几个波段一起按缓存估计开工时，
             # 剩余会被占满，算完一个波段再写出就会把别的波段的进程收掉。
             base_mb = (
-                tile_worker_mb(ms_cam.width * ms_cam.height * 2)
+                tile_worker_mb(ms_cam.width * ms_cam.height * ms_px_bytes)
                 if ms_cam is not None
                 else TILE_WORKER_MB
             )
@@ -770,21 +830,29 @@ def run_mosaic(
             write_mb = band_write_mb(ortho_grid.width, ortho_grid.height, 1)
             with reserve_memory(write_mb, growth_since_now()):
                 n_par, per = plan_ortho_band_pools(len(ms_specs), tile_n, base_mb)
-                if n_par > 1:
+                ref = _ms_seam_reference([name for name, *_ in ms_specs]) if color_follow else None
+                remain = [item for item in ms_specs if item[0] != ref]
+                if ref is not None:
+                    got = _run_band(ref, per, inflated)
+                    if got:
+                        shot_of = next(item[4] for item in ms_specs if item[0] == ref)
+                        _capture_shot_labels(ref, got[1], shot_of)
+                        _commit_band(*got)
+                if n_par > 1 and remain:
                     log(
                         f"多光谱正射并发 {n_par} 波段 × {per} 进程"
                         f"（单进程按 {inflated} MB 估计，并留出写出 {write_mb} MB）"
                     )
                     with ThreadPoolExecutor(max_workers=n_par) as pool:
                         futs = [
-                            pool.submit(_run_band, band, per, inflated) for band, *_ in ms_specs
+                            pool.submit(_run_band, band, per, inflated) for band, *_ in remain
                         ]
                         for fut in as_completed(futs):
                             got = fut.result()
                             if got:
                                 _commit_band(*got)
                 else:
-                    for band, *_ in ms_specs:
+                    for band, *_ in remain:
                         got = _run_band(band, per, inflated)
                         if got:
                             _commit_band(*got)
@@ -792,8 +860,60 @@ def run_mosaic(
             for band, *_ in ms_specs:
                 got = _run_band(band, ortho_workers)
                 if got:
+                    if color_follow:
+                        shot_of = next(item[4] for item in ms_specs if item[0] == band)
+                        _capture_shot_labels(band, got[1], shot_of)
                     _commit_band(*got)
+    for band in rgb_bands:
+        got = _run_band(band, ortho_workers, shot_labels=shot_labels)
+        if got:
+            _commit_band(*got)
+    if rgb_raster is not None:
+        rgb_raster.evict()
+        release_heap()
+        log("彩色正射累加器页已退回")
     timings["ortho"] = time.perf_counter() - t_ortho
+    if files.get("bands") and len(files["bands"]) >= 2:
+        try:
+            import shutil
+
+            from ms_mosaic.band_alignment_qa import check_channel_alignment
+
+            quality_src = cache_dir / "band_align_quality.json"
+            if quality_src.is_file():
+                shutil.copyfile(quality_src, extras_dir / "band_align_quality.json")
+                files["band_align_quality"] = str(extras_dir / "band_align_quality.json")
+            qa_path = extras_dir / "channel_alignment.json"
+            channel_qa = check_channel_alignment(files["bands"], qa_path)
+            files["channel_alignment"] = str(qa_path)
+            log(
+                f"通道对齐检查：{channel_qa.get('status')}，"
+                f"未通过项 {channel_qa.get('failed_comparisons') or '无'}，详见 {qa_path.name}"
+            )
+            for name, stats in (channel_qa.get("comparisons") or {}).items():
+                median = stats.get("median")
+                p95 = stats.get("p95")
+                log(
+                    f"通道对齐 {name}：可测 {stats.get('count')} 个窗口，"
+                    f"中位 {'—' if median is None else f'{median:.2f}'} px，"
+                    f"P95 {'—' if p95 is None else f'{p95:.2f}'} px，"
+                    f"复核确认超过 2 px 的窗口 {stats.get('confirmed_over_2px')} 个，"
+                    f"低响应 {stats.get('low_response_windows')} 个"
+                )
+            if align is not None and align.low_confidence:
+                log(f"波段配准仍有 {align.low_confidence} 张低置信影像使用全测区中位关系，通道对齐不能据此判为达标")
+                if qa_path.is_file():
+                    import json
+
+                    saved = json.loads(qa_path.read_text(encoding="utf-8"))
+                    saved["low_confidence_images"] = int(align.low_confidence)
+                    saved["status"] = "failed"
+                    failed = list(saved.get("failed_comparisons") or [])
+                    failed.append("存在低置信配准")
+                    saved["failed_comparisons"] = failed
+                    qa_path.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:
+            log(f"通道对齐检查未完成（成果已写出）：{exc}")
     reporter.stage_done("S5_ortho", timings["ortho"])
     early = _barrier(control, reporter, "S5_ortho")
     if early:
@@ -871,7 +991,7 @@ def run_mosaic(
         color_correction="RGB 开启，多光谱关闭" if rgb_gain else "关闭",
     )
     primary = [im for im in block.primary() if im.index in at.poses]
-    primary_cam = at.cameras.get(PRIMARY_BAND) or next(iter(at.cameras.values()), None)
+    primary_cam = at.cameras.get(block.primary_band()) or next(iter(at.cameras.values()), None)
     color_cams = {im.index: primary_cam for im in primary} if primary_cam is not None else {}
     color_poses = {im.index: at.poses[im.index] for im in primary}
     payload["figures"] = render_report_figures(

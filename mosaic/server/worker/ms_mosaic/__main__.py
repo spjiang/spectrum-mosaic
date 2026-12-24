@@ -136,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
         _flag("camera_source"),
         choices=CAMERA_SOURCES,
         default=None,
-        help="相机类型（Web: camera_source）。auto 自动识别；max_ms MAX 多光谱；wayho_rgb Wayho VEN RGB",
+        help="相机类型（Web: camera_source）。auto 自动识别；max_ms 多光谱相机；wayho_rgb Wayho VEN RGB",
     )
     parser.add_argument(
         _flag("pixel_size_um"),
@@ -148,7 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         _flag("primary_band"),
         default=None,
-        help="主波段（Web: primary_band）。当前管线固定 Color，非 Color 将报错",
+        help="主波段（Web: primary_band）。留空时有 Color 用 Color，否则用测区第一个光谱波段",
     )
     parser.add_argument(_flag("workers_at"), type=int, default=None, help="空三并行度（Web: workers_at）")
     parser.add_argument(
@@ -224,7 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         _flag("at_bands"),
         default=None,
-        help="空三波段，逗号分隔（Web: at_bands）。留空为全部；例: Color,800nm",
+        help="空三波段，逗号分隔（Web: at_bands）。留空只解 Color；例: Color,800nm",
     )
     parser.add_argument(
         _flag("color_correction"),
@@ -289,10 +289,6 @@ def args_to_params(args: argparse.Namespace) -> dict[str, Any]:
     if params.get("preset") == "rgb_preview":
         params["bands"] = ["Color"]
         params["at_bands"] = ["Color"]
-
-    primary = params.get("primary_band")
-    if primary is not None and str(primary) != "Color":
-        raise SystemExit(f"primary_band 当前仅支持 Color，收到: {primary!r}")
 
     # 必填路径始终写入，便于下游
     params["input_dir"] = str(args.input_dir)

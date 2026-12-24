@@ -84,9 +84,10 @@ def validate_param_values(defs: Sequence[Any], values: dict[str, Any]) -> list[s
                 errors.append("像元尺寸须在 0.5～30 微米之间")
         if defn.key == "at_bands" and isinstance(raw, list) and raw:
             names = {str(item) for item in raw}
-            default = {"Color", "450nm", "550nm", "650nm", "720nm", "750nm", "800nm", "850nm"}
-            if names != default and "Color" not in names:
-                errors.append("空三波段必须包含 Color")
+            # 有 Color 的测区仍由 Worker 要求空三包含 Color。
+            # 没有 Color 的纯多光谱测区允许只提交实际存在的波段。
+            if not names:
+                errors.append("空三波段不能为空")
     return errors
 
 

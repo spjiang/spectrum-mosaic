@@ -9,6 +9,7 @@ def test_parse_capture_name_accepts_new_exposure_and_new_band():
     assert parse_capture_name("MAX_0008_Color_D.jpg") == (8, "Color", "D")
     assert parse_capture_name("MAX_0008_510nm_D.tif") == (8, "510nm", "D")
     assert parse_capture_name("MAX_0012_1200nm_R.tif") == (12, "1200nm", "R")
+    assert parse_capture_name("IMG_0008_560nm.tif") == (8, "560nm", "D")
     assert parse_capture_name("notes.txt") is None
 
 

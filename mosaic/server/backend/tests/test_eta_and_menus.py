@@ -18,6 +18,11 @@ def test_execute_role_also_sees_incremental_menu():
     assert "incremental" not in _ensure_public(["profiles", "jobs"])
 
 
+def test_execute_role_also_sees_cull_menu():
+    assert "cull" in _ensure_public(["execute", "jobs"])
+    assert "cull" not in _ensure_public(["profiles", "jobs"])
+
+
 def test_eta_uses_median_of_finished_jobs():
     now = datetime.now(timezone.utc)
     past = SimpleNamespace(

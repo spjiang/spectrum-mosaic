@@ -1,0 +1,66 @@
+---
+description: mosaic/server/backend 下 FastAPI、SQLAlchemy 2、Pydantic 2 后端规范
+globs: ["mosaic/server/backend/**/*.py", "mosaic/server/backend/requirements*.txt", "mosaic/server/backend/pyproject.toml"]
+alwaysApply: false
+---
+
+# FastAPI 后端规范
+
+## 1. 技术栈与项目约定
+
+- 后端使用 FastAPI、SQLAlchemy 2、Pydantic 2、PostgreSQL。不得引入 Django 或替换 ORM。
+- 先检查项目实际使用同步还是异步 SQLAlchemy Engine/Session；严格沿用现有模式，不混用 `Session` 与 `AsyncSession`。
+- 依赖注入沿用现有 `APIRouter`、`Depends`、数据库 Session、认证和异常处理封装。
+- 业务规则放在现有 `app/services`；路由层负责 HTTP 参数、认证授权和响应适配。
+- 数据访问沿用现有 SQLAlchemy 模型和查询封装，不在路由里堆积复杂 SQL。
+
+## 2. SQLAlchemy 2
+
+- 使用 SQLAlchemy 2 风格 API，遵循项目当前的 `select()`、`Session.execute()` / `AsyncSession.execute()` 等写法。
+- 明确 Session 生命周期、提交/回滚责任和事务边界；避免在多个层重复 commit。
+- 不在请求结束后继续使用已关闭 Session，不跨任务/线程共享 Session。
+- 注意 N+1 查询、懒加载触发、批量写入、分页上限和连接池压力。
+- 使用 ORM 或参数化 SQL；禁止拼接不可信输入形成 SQL。
+- 修改模型前检查关联关系、级联行为、唯一约束、索引和现有迁移。
+
+## 3. Pydantic 2 与 API 契约
+
+- 使用 Pydantic 2 的项目既有写法；不要引入 Pydantic 1 的旧 API 或兼容层。
+- 沿用现有 Schema 的命名、字段别名、序列化和校验模式。
+- 请求 Schema、响应 Schema 和 SQLAlchemy ORM Model 职责分离，除非项目现有设计明确采用其他方式。
+- API 路径、HTTP 方法、字段名、可空语义、默认值、分页结构、状态码和错误响应保持兼容。
+- 不把 ORM 内部字段或敏感字段直接暴露给客户端。
+- 对分页、排序、筛选、上传大小和批量数量设置合理边界；排序字段使用白名单。
+- 不信任客户端传入的用户 ID、租户 ID、文件归属或权限标记；必须在服务端校验资源访问权。
+
+## 4. 异常、安全与日志
+
+- 区分业务异常、校验异常、权限异常和系统异常；使用项目统一异常处理。
+- 不返回堆栈、SQL、数据库连接串、内部路径或敏感配置。
+- 不吞异常；捕获异常后必须有明确处理、上下文日志或重新抛出。
+- 日志使用项目既有格式和关联 ID；不记录密码、Token、密钥、完整 `.env` 或不必要的客户数据。
+- 防止 SQL 注入、路径穿越、任意文件读取、越权访问、SSRF 和不受控命令执行。
+- 文件上传检查扩展名、MIME/内容、大小、保存路径和访问权限；不能只信任客户端 Content-Type。
+
+## 5. 异步与 Worker / RabbitMQ
+
+- 拼图等耗时计算沿用现有 Worker 和 RabbitMQ，不在 FastAPI 请求协程中执行长时间 CPU/阻塞 I/O。
+- 先理解现有消息格式、队列名、任务 ID、状态流转、重试、ack/nack 和结果存储，不擅自改变契约。
+- 发布任务前保证必要业务记录和任务状态一致；明确数据库提交与消息发布之间的失败窗口，沿用项目已有可靠性方案。
+- Worker 消费逻辑考虑幂等、重复投递、失败重试、最大重试次数、超时、死信/失败记录和进程重启恢复；仅在现有架构支持时实现，不凭空引入新中间件。
+- 任务状态更新必须有明确状态机，避免重复消费导致状态倒退或结果覆盖。
+- 对 CPU 密集型栅格算法评估 Worker 并发、内存、临时磁盘和任务隔离，避免挤占 API 服务资源。
+- 不在 async 路由中直接调用长时间同步计算；数据库调用方式与项目 Session 模式保持一致。
+
+## 6. 配置与依赖
+
+- 配置沿用现有 Settings / 环境变量机制；不在代码中硬编码服务地址、密码、密钥或客户环境值。
+- 新增配置项需提供安全默认值或明确必填校验，并更新脱敏后的示例配置/文档（如项目有）。
+- 不升级 FastAPI、SQLAlchemy、Pydantic、驱动或其他核心依赖，除非需求明确且评估兼容性。
+
+## 7. 测试
+
+- 后端测试位于 `mosaic/server/backend/tests`，使用 pytest。
+- 覆盖正常路径、无效输入、权限不足、资源不存在、异常路径、事务行为和关键 API 响应。
+- 测试使用隔离测试数据库/依赖覆盖，不连接客户现场或生产服务。
+- 修改异步/任务投递逻辑时，验证消息参数、任务状态、重复请求和失败路径；不要要求测试真实 RabbitMQ，除非项目已有集成测试环境。

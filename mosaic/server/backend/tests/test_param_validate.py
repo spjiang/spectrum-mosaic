@@ -47,7 +47,8 @@ def test_at_bands_subset_must_include_color():
     defs = [_d(key="at_bands", value_type="string[]")]
     assert validate_param_values(defs, {}) == []
     assert validate_param_values(defs, {"at_bands": ["Color", "800nm"]}) == []
-    assert validate_param_values(defs, {"at_bands": ["800nm"]}) == ["空三波段必须包含 Color"]
+    # 测区没有 Color 时，允许只提交实际存在的多光谱波段。
+    assert validate_param_values(defs, {"at_bands": ["800nm"]}) == []
 
 
 def test_assert_raises_http():

@@ -16,6 +16,7 @@ export const ROLE_HINT: Record<string, string> = {
 
 export type MenuKey =
   | "execute"
+  | "cull"
   | "incremental"
   | "pushbroom_workbench"
   | "pushbroom_guide"
@@ -82,6 +83,7 @@ export function catalogFor(features: Features): MenuDef[] {
 
 export const MENU_CATALOG: MenuDef[] = [
   { key: "execute", label: "提交任务", path: "/execute", group: "框幅拼图", roles: ["admin", "executor"], hint: "提交一次框幅正射和 DSM 任务" },
+  { key: "cull", label: "照片删减", path: "/cull", group: "框幅拼图", roles: ["admin", "executor"], hint: "按航线把废曝光标成这次拼图不用，原始文件仍留在测区目录" },
   { key: "jobs", label: "任务记录", path: "/jobs", group: "框幅拼图", roles: ["admin", "configurator", "executor", "viewer"], hint: "查看框幅任务的进度、成果和历史" },
   { key: "profiles", label: "参数方案", path: "/profiles", group: "框幅拼图", roles: ["admin", "configurator", "executor", "viewer"], hint: "框幅任务使用的参数模板，和推扫的任务方案不是同一套" },
   { key: "seam", label: "拼接线", path: "/seam", group: "框幅拼图", roles: ["admin", "configurator", "executor", "viewer"], hint: "在已有正射成果上调整拼接线" },

@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import quote
 
 import jwt
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
@@ -312,6 +312,20 @@ def set_flight_mount(
 ) -> dict[str, Any]:
     mounts.set_override(db, user, flight_name, body.profile_id)
     return {"ok": True}
+
+
+@router.get("/dirs")
+def list_dirs(
+    path: str = Query(""),
+    settings: Settings = Depends(require_enabled),
+    user: User = Depends(require_roles("executor", "admin")),
+) -> dict[str, Any]:
+    admin = is_admin(user)
+    input_root, _ = svc.roots_for(user, settings, admin=admin)
+    target = (path or "").strip()
+    if target and not target.startswith("/data"):
+        raise HTTPException(400, "目录须位于容器 /data 下")
+    return svc.browse_input_dirs(target, input_root, settings)
 
 
 @router.get("/flights")

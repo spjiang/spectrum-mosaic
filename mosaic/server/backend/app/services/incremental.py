@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import shutil
 import threading
 import time
@@ -23,28 +22,19 @@ from sqlalchemy.orm import Session
 from app.auth import owner_may_autostart
 from app.config import Settings
 from app.models import IncrementalFile, IncrementalProject, IncrementalRound, JobRun, User
+from app.services.camera_sources import parse_ms_filename
 from app.services.jobs import append_run_log, assert_single_running, create_job, resolve_paths
 from app.services.mq import MQPublisher
 from app.services.paths import detach_derived_dirs, prepare_job_dirs, stamp_run_output_dir, validate_paths
 
 log = logging.getLogger("uvicorn.error")
 
-_NAME = re.compile(
-    r"^MAX_(\d+)_(Color|(?P<wl>\d+)nm)_(?P<role>[DWRdw])\.(?:jpg|jpeg|tif|tiff)$",
-    re.IGNORECASE,
-)
 BUSY = ("queued", "running", "paused", "awaiting_continue")
 
 
 def parse_capture_name(name: str) -> tuple[int, str, str] | None:
     """文件名 → 曝光号、波段、角色。对不上命名的文件不入册。"""
-    match = _NAME.match(Path(name).name)
-    if match is None:
-        return None
-    role = match.group("role").upper()
-    wl = match.group("wl")
-    band = f"{int(wl)}nm" if wl else "Color"
-    return int(match.group(1)), band, role
+    return parse_ms_filename(Path(name).name)
 
 
 def next_arrival(previous: tuple[str, int] | None, size: int) -> str:
@@ -460,6 +450,9 @@ def _rerun_same_job(
     for key in _RESUME_KEYS:
         snap.pop(key, None)
     snap["run_mode"] = "full"
+    from app.services.frame_shots import load_excluded_indexes
+
+    snap["excluded_shot_indexes"] = load_excluded_indexes(db, project.input_dir)
     detach_derived_dirs(snap, project.output_root)
     paths = resolve_paths(snap, project.input_dir, output_dir)
     for key, value in paths.items():

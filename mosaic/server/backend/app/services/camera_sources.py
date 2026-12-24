@@ -13,12 +13,16 @@ MAX_MS = "max_ms"
 WAYHO_RGB = "wayho_rgb"
 CAMERA_SOURCES = (AUTO, MAX_MS, WAYHO_RGB)
 SOURCE_LABELS = {
-    MAX_MS: "MAX 多光谱相机",
+    MAX_MS: "多光谱相机",
     WAYHO_RGB: "Wayho VEN 系列 RGB 相机",
 }
 
 MAX_NAME_RE = re.compile(
     r"^MAX_(\d+)_(Color|(?P<wl>\d+)nm)_(?P<role>[DWRdw])\.(?P<ext>jpg|jpeg|tif|tiff)$",
+    re.IGNORECASE,
+)
+GENERIC_NAME_RE = re.compile(
+    r"^(?:.*[_-])?(?P<idx>\d+)[_-](?P<band>Color|\d+nm)(?:[_-](?P<role>[DWRdw]))?\.(?P<ext>jpg|jpeg|tif|tiff)$",
     re.IGNORECASE,
 )
 SEQ_NAME_RE = re.compile(r"^(\d+)\.(tif|tiff|jpg|jpeg)$", re.IGNORECASE)
@@ -88,9 +92,27 @@ def focal_px_for(xmp: str, override_pixel_um: float | None = None) -> float | No
     return focal_mm * 1000.0 / pixel
 
 
+def parse_ms_filename(name: str) -> tuple[int, str, str] | None:
+    """解析多光谱文件名，返回 (曝光号, 波段, 角色)。MAX 命名优先。"""
+    matched = MAX_NAME_RE.match(name)
+    if matched:
+        wavelength = matched.group("wl")
+        band = f"{int(wavelength)}nm" if wavelength else "Color"
+        return int(matched.group(1)), band, matched.group("role").upper()
+    generic = GENERIC_NAME_RE.match(name)
+    if generic is None:
+        return None
+    band = generic.group("band")
+    if band.lower() != "color":
+        band = f"{int(band[:-2])}nm"
+    else:
+        band = "Color"
+    return int(generic.group("idx")), band, (generic.group("role") or "D").upper()
+
+
 def detect_source(files: list[Path]) -> str:
     """按文件名和首张序号影像的型号认相机。认不出时报错，说明支持的命名。"""
-    if any(MAX_NAME_RE.match(p.name) for p in files):
+    if any(parse_ms_filename(p.name) is not None for p in files):
         return MAX_MS
     numbered = sorted((p for p in files if SEQ_NAME_RE.match(p.name)), key=lambda p: p.name)
     if numbered:
@@ -104,6 +126,7 @@ def detect_source(files: list[Path]) -> str:
             f"确认是 Wayho VEN 相机后，请在处理方案里把相机类型设为 {WAYHO_RGB}"
         )
     raise ValueError(
-        "目录里没有可识别的航片。支持的命名：MAX 多光谱相机 MAX_<编号>_<Color|波长nm>_<D|W|R>.jpg/tif；"
+        "目录里没有可识别的航片。支持的命名：多光谱相机 MAX_<编号>_<Color|波长nm>_<D|W|R>.jpg/tif，"
+        "或 <曝光号>_<Color|波长nm>[_D|W|R].jpg/tif；"
         "Wayho VEN 系列 RGB 相机 <编号>.tif"
     )

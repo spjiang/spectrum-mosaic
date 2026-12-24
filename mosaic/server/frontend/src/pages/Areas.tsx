@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { Button, Card, Form, Input, InputNumber, Modal, Popconfirm, Space, Switch, Table, Tooltip, Typography, message } from "antd";
 import { QuestionCircleOutlined } from "@ant-design/icons";
 import { api, type IncrementalProject } from "../api";
+import DirPicker from "../components/DirPicker";
 
 function indexText(index?: number | null) {
   if (index == null) return "还没有";
@@ -232,14 +233,14 @@ export default function AreasPage() {
             label={<FieldLabel text="正式目录" help={FIELD_HELP.input_dir} />}
             rules={[{ required: true, message: "请填写正式目录" }]}
           >
-            <Input placeholder="/data/input/测区名" />
+            <DirPicker placeholder="/data/input/测区名" />
           </Form.Item>
           <Form.Item
             name="output_root"
             label={<FieldLabel text="输出根目录" help={FIELD_HELP.output_root} />}
             rules={[{ required: true, message: "请填写输出根目录" }]}
           >
-            <Input placeholder="/data/output/runs/测区名" />
+            <DirPicker kind="output" placeholder="/data/output/runs/测区名" />
           </Form.Item>
           <Form.Item name="auto_run" label={<FieldLabel text="入库后自动拼" help={FIELD_HELP.auto_run} />} valuePropName="checked">
             <Switch />

@@ -43,9 +43,10 @@ def _wayho_dir(tmp_path: Path, *, rig: str = "VEN-1220-32U3C-FPC-M05", n: int = 
 
 def test_detect_source_by_names_and_model(tmp_path: Path):
     assert detect_source([Path("MAX_0001_Color_D.jpg")]) == MAX_MS
+    assert detect_source([Path("IMG_0003_560nm.tif"), Path("IMG_0003_840nm.tif")]) == MAX_MS
     root = _wayho_dir(tmp_path)
     assert detect_source(sorted(root.iterdir())) == WAYHO_RGB
-    with pytest.raises(ValueError, match="MAX_<编号>"):
+    with pytest.raises(ValueError, match="曝光号"):
         detect_source([Path("notes.txt")])
 
 
@@ -103,6 +104,27 @@ def test_wayho_unknown_model_falls_back_to_ratio(tmp_path: Path):
     assert info["native_gsd_m"] == pytest.approx(gsd_m(120.0, 40))
     info = measure_native_gsd(_wayho_dir(tmp_path / "b", rig="VEN-0000"), pixel_size_um=2.4)
     assert info["native_gsd_m"] == pytest.approx(120.0 / 5000.0)
+
+
+def test_generic_no_color_native_gsd(tmp_path: Path):
+    import tifffile
+
+    blob = _xmp(rig="MS-GENERIC", agl=90.0, lat=22.50, lon=114.00)
+    for index, band in ((1, "560nm"), (1, "840nm"), (2, "560nm"), (2, "840nm")):
+        lat = 22.50 + (index - 1) * 1e-4
+        blob = _xmp(rig="MS-GENERIC", agl=90.0, lat=lat, lon=114.00)
+        tifffile.imwrite(
+            tmp_path / f"IMG_{index:04d}_{band}.tif",
+            np.zeros((30, 40), np.uint16),
+            extratags=[(700, "B", len(blob), blob, True)],
+        )
+    info = measure_native_gsd(tmp_path)
+    assert info["camera_source"] == MAX_MS
+    assert info["n_color"] == 0
+    assert info["n_shots"] == 2
+    assert info["bands"] == ["560nm", "840nm"]
+    assert info["n_ms_bands"] == 2
+    assert info["width"] == 40 and info["height"] == 30
 
 
 def test_unrecognized_dir_is_400(tmp_path: Path):

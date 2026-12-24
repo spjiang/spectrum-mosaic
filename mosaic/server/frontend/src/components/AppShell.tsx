@@ -3,6 +3,7 @@ import { Layout, Menu, Progress, Button, Tooltip, Dropdown, Tag, Modal, Typograp
 import type { MenuProps } from "antd";
 import {
   PlayCircleOutlined,
+  ScissorOutlined,
   CloudUploadOutlined,
   ProfileOutlined,
   UnorderedListOutlined,
@@ -34,6 +35,7 @@ import { useAuth } from "../auth";
 import { JobsProvider, useJobs } from "../jobsContext";
 import HomePage from "../pages/Home";
 import ExecutePage from "../pages/Execute";
+import CullPage from "../pages/Cull";
 import ProfilesListPage from "../pages/ProfilesList";
 import ProfileEditPage from "../pages/ProfileEdit";
 import JobsPage from "../pages/Jobs";
@@ -77,6 +79,7 @@ const { Sider, Header, Content } = Layout;
 const TITLE: Record<string, string> = {
   home: "首页",
   execute: "提交任务",
+  cull: "照片删减",
   incremental: "增量测区",
   pushbroom_workbench: "架次任务",
   pushbroom_guide: "推扫拼图手册",
@@ -99,6 +102,7 @@ const TITLE: Record<string, string> = {
 
 const MENU_ICON: Record<MenuKey, ReactNode> = {
   execute: <PlayCircleOutlined />,
+  cull: <ScissorOutlined />,
   incremental: <CloudUploadOutlined />,
   pushbroom_workbench: <ScanOutlined />,
   pushbroom_guide: <NodeIndexOutlined />,
@@ -355,6 +359,14 @@ function AppShellBody({
           <Routes>
             <Route path="/" element={<HomePage />} />
             <Route path="/execute" element={<ExecutePage />} />
+            <Route
+              path="/cull"
+              element={
+                <Guard allow={canMenu("cull")}>
+                  <CullPage />
+                </Guard>
+              }
+            />
             <Route
               path="/incremental"
               element={

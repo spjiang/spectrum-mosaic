@@ -182,6 +182,7 @@ def _run_stages_body(
             max_tilt_deg=_as_float(params.get("max_tilt_deg")),
             drop_white_panel=_as_bool(params.get("drop_white_panel"), True),
             require_pos=_as_bool(params.get("require_pos"), True),
+            excluded_shot_indexes=_as_id_list(params.get("excluded_shot_indexes")),
             camera_source=params.get("camera_source") or None,
             pixel_size_um=_as_float(params.get("pixel_size_um")),
             sigma_xy_m=_as_float(params.get("sigma_xy_m")),

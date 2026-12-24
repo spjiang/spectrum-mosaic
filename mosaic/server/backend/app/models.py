@@ -266,6 +266,16 @@ class PushbroomProcessScheme(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 
 
+class FrameShotExclusion(Base):
+    """框幅测区里标成这次不用的曝光编号。原始航片仍留在目录中。"""
+
+    __tablename__ = "frame_shot_exclusions"
+    input_dir: Mapped[str] = mapped_column(Text, primary_key=True)
+    shot_indexes: Mapped[list] = mapped_column(JSONB, default=list)
+    updated_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
 class PushbroomFlightHide(Base):
     """从架次列表逻辑删除的目录。原始数据仍在磁盘上。"""
 

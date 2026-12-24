@@ -239,10 +239,11 @@ def rebuild_block(
     max_tilt_deg: float | None = None,
     drop_white_panel: bool = True,
     require_pos: bool = True,
+    excluded_shot_indexes=None,
     camera_source: str | None = None,
     pixel_size_um: float | None = None,
 ) -> Block:
-    from ms_mosaic.scene import MIN_AGL_M, MAX_TILT_DEG, build_block, usable_shots
+    from ms_mosaic.scene import MIN_AGL_M, MAX_TILT_DEG, apply_manual_exclude, build_block, usable_shots
     from ms_mosaic.sources import scan_input
 
     shots = scan_input(
@@ -258,6 +259,9 @@ def rebuild_block(
         drop_white_panel=drop_white_panel,
         require_pos=require_pos,
     )
+    keep, _ = apply_manual_exclude(keep, excluded_shot_indexes)
+    if not keep:
+        raise ValueError("全部曝光都被标成不用，或被自动规则去掉")
     if max_frames is not None:
         keys = sorted(keep)[: int(max_frames)]
         keep = {k: keep[k] for k in keys}
@@ -278,6 +282,7 @@ def resolve_sparse(
     max_tilt_deg: float | None = None,
     drop_white_panel: bool = True,
     require_pos: bool = True,
+    excluded_shot_indexes=None,
     sigma_xy_m: float | None = None,
     sigma_z_m: float | None = None,
     sigma_attitude_deg: float | None = None,
@@ -312,6 +317,7 @@ def resolve_sparse(
             max_tilt_deg=max_tilt_deg,
             drop_white_panel=drop_white_panel,
             require_pos=require_pos,
+            excluded_shot_indexes=excluded_shot_indexes,
             camera_source=camera_source,
             pixel_size_um=pixel_size_um,
         )
@@ -326,6 +332,7 @@ def resolve_sparse(
         "max_features": 8192 if max_features is None else int(max_features),
         "drop_white_panel": drop_white_panel,
         "require_pos": require_pos,
+        "excluded_shot_indexes": excluded_shot_indexes,
         "calibrate_intrinsics": calibrate_intrinsics,
         "ba_stage3": ba_stage3,
         "at_bands": at_bands,

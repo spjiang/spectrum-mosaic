@@ -17,9 +17,10 @@ import {
   message,
 } from "antd";
 import { PlayCircleOutlined, QuestionCircleOutlined } from "@ant-design/icons";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { useAuth } from "../auth";
+import DirPicker from "../components/DirPicker";
 import { useJobs } from "../jobsContext";
 import JobStatusTag from "../components/JobStatusTag";
 import JobSnapshot from "../components/JobSnapshot";
@@ -178,6 +179,7 @@ export default function ExecutePage() {
   const cameraSource: string | null = selected?.values?.camera_source || null;
   const pixelSizeUm: number | null = asPositiveNumber(selected?.values?.pixel_size_um) || null;
   const [cameraNote, setCameraNote] = useState("");
+  const [excludedCount, setExcludedCount] = useState(0);
 
   useEffect(() => {
     Promise.all([api.paramDefs(), api.profiles()])
@@ -320,12 +322,21 @@ export default function ExecutePage() {
       setGsdSamples(0);
       setGsdAfterAt(false);
       setCameraNote("");
+      setExcludedCount(0);
       setGsdNote(dir ? "输入目录须位于 /data 下" : "");
       return;
     }
     let cancelled = false;
     const timer = window.setTimeout(() => {
       setSceneLoading(true);
+      api
+        .frameShotSummary(dir)
+        .then((summaryRow) => {
+          if (!cancelled) setExcludedCount(summaryRow.n_excluded || 0);
+        })
+        .catch(() => {
+          if (!cancelled) setExcludedCount(0);
+        });
       api
         .nativeGsd(dir, { source: cameraSource, pixelSizeUm })
         .then((r) => {
@@ -334,18 +345,19 @@ export default function ExecutePage() {
           setGsdSamples(r.n_samples);
           setGsdAfterAt(Boolean(r.resolution_after_at));
           setGsdNote("");
+          const shotCount = r.n_shots ?? r.n_color ?? 0;
           setCameraNote(
             r.camera_label
               ? `相机：${r.camera_label}（${r.camera_detected ? "自动识别" : "参数方案指定"}）` +
-                  `，${r.n_color ?? 0} 张 Color` +
+                  (r.n_color ? `，${r.n_color} 张 Color` : `，${shotCount} 张航片`) +
                   ((r.n_ms_bands ?? 0) > 0 ? ` + ${r.n_ms_bands} 个多光谱波段` : "，无多光谱")
               : "",
           );
-          if (r.width && r.height && r.n_color) {
+          if (r.width && r.height && shotCount) {
             setScene({
               width: r.width,
               height: r.height,
-              nColor: r.n_color,
+              nColor: shotCount,
               nMsBands: r.n_ms_bands ?? 0,
               nativeGsdM: r.native_gsd_m,
               spanXM: r.span_x_m ?? null,
@@ -469,16 +481,25 @@ export default function ExecutePage() {
                 label="测区数据"
                 help="只能填写本账号的目录 /data/input/自己的用户名，及其子目录。航片用 SSH 传到这个目录。不能改成其它测区，也不要填自己电脑上的路径。"
               />
-              <Input
-                style={{ marginTop: 6 }}
-                disabled={!allowRun}
-                placeholder="选择已挂载的测区目录"
-                value={inputDir}
-                onChange={(e) => setInputDir(e.target.value)}
-              />
+              <div style={{ marginTop: 6 }}>
+                <DirPicker
+                  value={inputDir}
+                  disabled={!allowRun}
+                  placeholder="选择已挂载的测区目录"
+                  onChange={setInputDir}
+                />
+              </div>
               {cameraNote ? (
                 <div style={{ marginTop: 4 }}>
                   <Typography.Text type="secondary">{cameraNote}</Typography.Text>
+                </div>
+              ) : null}
+              {excludedCount > 0 ? (
+                <div style={{ marginTop: 4 }}>
+                  <Typography.Text type="secondary">
+                    已排除 {excludedCount} 次曝光。原始文件仍在目录里。{" "}
+                    <Link to={`/cull?dir=${encodeURIComponent(inputDir.trim())}`}>去照片删减</Link>
+                  </Typography.Text>
                 </div>
               ) : null}
               <div style={{ marginTop: 10 }}>
@@ -502,7 +523,7 @@ export default function ExecutePage() {
                     {nativeGsd ? (
                       <Typography.Text type="secondary">
                         {" "}
-                        影像原始分辨率 {nativeGsd.toFixed(4)} m（航高取 {gsdSamples} 张 Color）
+                        影像原始分辨率 {nativeGsd.toFixed(4)} m（航高取 {gsdSamples} 张航片）
                       </Typography.Text>
                     ) : null}
                   </div>
@@ -529,7 +550,7 @@ export default function ExecutePage() {
                         {nativeGsd
                           ? gsdAfterAt
                             ? `按相对起飞点航高预估约 ${nativeGsd.toFixed(4)} m。这台相机没有离地高度，空三后按实际离地高度确定，测区比起飞点高时成果会更细。选 1/2、1/4 只放大成果像元，覆盖不缩小。`
-                            : `原始分辨率 ${nativeGsd.toFixed(4)} m（航高取 ${gsdSamples} 张 Color）。选 1/2、1/4 只放大成果像元，覆盖不缩小。`
+                            : `原始分辨率 ${nativeGsd.toFixed(4)} m（航高取 ${gsdSamples} 张航片）。选 1/2、1/4 只放大成果像元，覆盖不缩小。`
                           : gsdNote || "填写测区目录后自动读取原始分辨率"}
                       </Typography.Text>
                     </div>
@@ -542,13 +563,15 @@ export default function ExecutePage() {
                 label="成果目录"
                 help="只能填写 /data/output/runs/自己的用户名。每次开始处理会在下面新建时间戳子目录，不覆盖上一次成果，也不能写到别人的成果目录。"
               />
-              <Input
-                style={{ marginTop: 6 }}
-                disabled={!allowRun}
-                placeholder="处理完成后写入的目录"
-                value={outputDir}
-                onChange={(e) => setOutputDir(e.target.value)}
-              />
+              <div style={{ marginTop: 6 }}>
+                <DirPicker
+                  kind="output"
+                  value={outputDir}
+                  disabled={!allowRun}
+                  placeholder="处理完成后写入的目录"
+                  onChange={setOutputDir}
+                />
+              </div>
             </div>
             <div>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>

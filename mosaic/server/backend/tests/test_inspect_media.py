@@ -15,6 +15,9 @@ def test_resolve_band_labels_from_filename_and_xmp():
     ms = resolve_band_labels("MAX_0136_450nm_D.tif", 1)
     assert ms[0]["name"] == "450nm"
     assert ms[0]["wavelength_nm"] == 450
+    generic = resolve_band_labels("IMG_0003_560nm.tif", 1)
+    assert generic[0]["name"] == "560nm"
+    assert generic[0]["wavelength_nm"] == 560
     xmp = resolve_band_labels(
         "shot.tif",
         1,
@@ -23,6 +26,18 @@ def test_resolve_band_labels_from_filename_and_xmp():
     assert xmp[0]["name"] == "550nm"
     grp = resolve_band_labels("Orthomosaic_pix_surf_group3.tif", 1)
     assert grp[0]["name"] == "650nm"
+    mapped = resolve_band_labels(
+        "Orthomosaic_pix_surf_group1.tif",
+        1,
+        manifest={
+            "bands": [
+                {"group_index": 0, "name": "Color"},
+                {"group_index": 1, "name": "560nm", "center_wavelength_nm": 560},
+            ]
+        },
+    )
+    assert mapped[0]["name"] == "560nm"
+    assert mapped[0]["wavelength_nm"] == 560
     rgb = resolve_band_labels("MAX_0001_Color_D.jpg", 3)
     assert [b["name"] for b in rgb] == ["R", "G", "B"]
     rgb_xmp = resolve_band_labels(

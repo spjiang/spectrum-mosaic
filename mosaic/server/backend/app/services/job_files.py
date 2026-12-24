@@ -188,6 +188,89 @@ def quality_view(job: JobRun) -> dict[str, Any]:
         "cameras": cameras,
         "histogram": histogram,
         "figures": figures,
+        "channel_alignment": _channel_alignment(job),
+        "band_manifest": _band_manifest(job),
+        "band_align_quality": _band_align_quality(job),
+    }
+
+
+def _channel_alignment(job: JobRun) -> dict[str, Any] | None:
+    path = _output(job) / "附件" / "channel_alignment.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    comparisons = []
+    for name, stats in (payload.get("comparisons") or {}).items():
+        if not isinstance(stats, dict):
+            continue
+        comparisons.append(
+            {
+                "name": name,
+                "count": stats.get("count"),
+                "median": _num(stats.get("median"), 3),
+                "p95": _num(stats.get("p95"), 3),
+                "p99": _num(stats.get("p99"), 3),
+                "confirmed_over_2px": stats.get("confirmed_over_2px"),
+            }
+        )
+    return {
+        "status": payload.get("status"),
+        "reference": payload.get("reference"),
+        "failed_comparisons": payload.get("failed_comparisons") or [],
+        "warning_comparisons": payload.get("warning_comparisons") or [],
+        "comparisons": comparisons,
+    }
+
+
+def _band_align_quality(job: JobRun) -> dict[str, Any] | None:
+    path = _output(job) / "附件" / "band_align_quality.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return {
+        "reference": payload.get("reference"),
+        "shots": payload.get("shots"),
+        "low_confidence": payload.get("low_confidence"),
+        "residual_used": payload.get("residual_used"),
+        "residual_skipped": payload.get("residual_skipped"),
+        "cycle_checked": payload.get("cycle_checked"),
+        "cycle_over_2px": payload.get("cycle_over_2px"),
+        "cycle_max_px": payload.get("cycle_max_px"),
+        "cycle_interior_over_2px": payload.get("cycle_interior_over_2px"),
+        "cycle_interior_max_px": payload.get("cycle_interior_max_px"),
+        "cluster_residual_used": payload.get("cluster_residual_used"),
+    }
+
+
+def _band_manifest(job: JobRun) -> dict[str, Any] | None:
+    path = _output(job) / "附件" / "band_manifest.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    bands = []
+    for item in payload.get("bands") or []:
+        if not isinstance(item, dict):
+            continue
+        bands.append(
+            {
+                "name": item.get("name") or item.get("band_id"),
+                "group_index": item.get("group_index"),
+                "center_wavelength_nm": item.get("center_wavelength_nm"),
+                "role": item.get("role"),
+            }
+        )
+    return {
+        "geometry_primary": payload.get("geometry_primary"),
+        "bands": bands,
     }
 
 

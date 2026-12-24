@@ -48,3 +48,8 @@ release/server/frontend/node_modules/
 release/server/frontend/dist/
 
 .worktrees/
+
+# 本地发版/更新产物，体积过大，GitHub 放不下
+/update/*.zip
+/update/*.tar
+/update/*.tar.gz

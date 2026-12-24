@@ -61,6 +61,34 @@ def test_parse_ignores_zip():
     assert parse_filename(Path("MAX_0010_Color_D.zip")) is None
 
 
+def test_parse_generic_multispectral_names():
+    rec = parse_filename(Path("IMG_0003_560nm.tif"))
+    assert rec is not None
+    assert rec.index == 3
+    assert rec.band == "560nm"
+    assert rec.wavelength_nm == 560
+    assert rec.role == "D"
+    rec = parse_filename(Path("shot_12_Color.jpg"))
+    assert rec is not None and rec.index == 12 and rec.band == "Color" and rec.kind == "rgb"
+    rec = parse_filename(Path("0007_717nm_R.tif"))
+    assert rec is not None and rec.band == "717nm" and rec.role == "R"
+    assert parse_filename(Path("notes_550nm.tif")) is None
+
+
+def test_scan_directory_accepts_generic_names(tmp_path: Path):
+    import numpy as np
+    import tifffile
+    from PIL import Image
+
+    Image.new("RGB", (8, 6), (20, 30, 40)).save(tmp_path / "IMG_0003_Color.jpg")
+    tifffile.imwrite(tmp_path / "IMG_0003_560nm.tif", np.zeros((6, 8), np.uint16))
+    tifffile.imwrite(tmp_path / "IMG_0003_840nm.tif", np.zeros((6, 8), np.uint16))
+    shots = scan_directory(tmp_path)
+    assert set(shots) == {3}
+    assert shots[3].rgb is not None and shots[3].rgb.band == "Color"
+    assert set(shots[3].ms) == {"560nm", "840nm"}
+
+
 def test_group_shots_binds_rgb_and_bands():
     files = [
         parse_filename(Path("MAX_0003_Color_D.jpg")),

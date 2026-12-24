@@ -164,16 +164,60 @@ def _fmt_nm(value: str | float | int | None) -> tuple[str | None, float | None]:
     return label, nm
 
 
+def _load_nearby_manifest(path: Path | None) -> dict[str, Any] | None:
+    if path is None:
+        return None
+    root = Path(path)
+    candidates = [
+        root.parent / "band_manifest.json",
+        root.parent / "附件" / "band_manifest.json",
+        root.parent.parent / "附件" / "band_manifest.json",
+        root.parent.parent / "band_manifest.json",
+    ]
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            import json
+
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _manifest_group_label(manifest: dict[str, Any] | None, group_index: int) -> tuple[str | None, float | None]:
+    if not manifest:
+        return None, None
+    for item in manifest.get("bands") or []:
+        if int(item.get("group_index", -1)) == group_index:
+            name = item.get("name") or item.get("band_id")
+            wl = item.get("center_wavelength_nm")
+            return (str(name) if name else None), (None if wl is None else float(wl))
+    order = manifest.get("order") or []
+    if 0 <= group_index < len(order):
+        name = str(order[group_index])
+        matched = re.search(r"(\d+)", name)
+        wl = float(matched.group(1)) if name.endswith("nm") and matched else None
+        return name, wl
+    return None, None
+
+
 def resolve_band_labels(
     filename: str,
     count: int,
     xmp_tags: list[dict[str, str]] | None = None,
+    source_path: Path | None = None,
+    manifest: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """给每个通道起名：450nm / Color 的 R、G、B，而不是「波段 1」。"""
     xmp_tags = xmp_tags or []
     stem = Path(filename).name
     file_label: str | None = None
     file_nm: float | None = None
+    manifest = manifest or _load_nearby_manifest(source_path)
 
     wl_file = _FILE_WL.search(stem)
     if wl_file:
@@ -186,9 +230,13 @@ def resolve_band_labels(
         grp = _FILE_GROUP.search(stem)
         if grp:
             gi = int(grp.group(1))
-            if gi == 0:
+            mapped, mapped_nm = _manifest_group_label(manifest, gi)
+            if mapped:
+                file_label, file_nm = mapped, mapped_nm
+            elif gi == 0:
                 file_label = "Color"
             elif 1 <= gi <= len(_MS_GROUPS):
+                # 没有清单的历史 S810 成果继续按旧组号解释，避免把旧任务显示错。
                 file_label = _MS_GROUPS[gi - 1]
                 file_nm = float(file_label.replace("nm", ""))
 
@@ -727,7 +775,7 @@ def build_meta(sess: InspectSession) -> dict[str, Any]:
             dtype = str(arr.dtype)
             source = arr
 
-    labels = resolve_band_labels(sess.filename, count, xmp_tags)
+    labels = resolve_band_labels(sess.filename, count, xmp_tags, source_path=path)
     bands = _band_stats(source, nodata, labels)
     preview_bytes, pw, ph, pscale = _preview_png(source, nodata)
     if sess.lazy and max(h, w) > 0:

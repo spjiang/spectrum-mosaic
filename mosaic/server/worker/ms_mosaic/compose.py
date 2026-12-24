@@ -237,7 +237,10 @@ def _ortho_setup(payload: dict):
     path = payload.get("dsm_z_path")
     if path:
         ctx["dsm_z"] = np.load(path, mmap_mode="r")
-    ctx["images"] = NativeImageCache(payload["paths"], limit=CACHE_PER_WORKER)
+    ctx["images"] = NativeImageCache(payload["paths"], limit=CACHE_PER_WORKER, warps=payload.get("warps"))
+    shot_path = payload.get("shot_labels_path")
+    if shot_path:
+        ctx["shot_labels"] = np.load(shot_path, mmap_mode="r")
     device = payload.get("gpu_device")
     if device is not None:
         from ms_mosaic.ortho_gpu import limit_device_memory
@@ -334,7 +337,15 @@ def _ortho_fn(ctx: dict, window: tuple[int, int, int, int]):
     gains = ctx.get("gains") or {}
     if gains:
         stack = apply_gains(stack, gains)
-    labels = _seam_labels(ctx, window, stack, ctx.get("seam_edits") or [])
+    edits = ctx.get("seam_edits") or []
+    labels = None
+    shot_labels = ctx.get("shot_labels")
+    shot_of = ctx.get("shot_of") or {}
+    if shot_labels is not None and not edits and shot_of:
+        row0, col0, rows, cols = window
+        labels = labels_from_shot_map(shot_labels[row0 : row0 + rows, col0 : col0 + cols], stack, shot_of)
+    if labels is None:
+        labels = _seam_labels(ctx, window, stack, edits)
     mosaic = multiband_blend(stack, labels)
     return mosaic, labels, list(stack.views)
 
@@ -358,6 +369,9 @@ def render_band(
     seam_edits: list | None = None,
     bands_order: Sequence[str] | None = None,
     per_worker_mb: int | None = None,
+    warps: dict | None = None,
+    shot_of: dict | None = None,
+    shot_labels: np.ndarray | None = None,
 ) -> BandRaster:
     """整幅正射（浮点，落盘累加）+ 拼接线标号。标号是块内视角下标，views 是全局影像 id。
 
@@ -367,8 +381,8 @@ def render_band(
     use_gain = (band == RGB_BAND) if gain is None else bool(gain)
     windows = list(grid.tiles(tile, overlap=overlap))
     any_cam = next(iter(cameras.values()))
-    # 影像缓存保持原始位深：RGB 3×uint8，多光谱 1×uint16
-    image_bytes = any_cam.width * any_cam.height * (3 if band == RGB_BAND else 2)
+    # 影像缓存保持原始位深：RGB 3×uint8，多光谱 1×uint16；配准过的多光谱是 1×float32
+    image_bytes = any_cam.width * any_cam.height * (3 if band == RGB_BAND else 4 if warps else 2)
     shared = _share_array(np.asarray(dsm_z))
     payload = {
         "grid": grid,
@@ -382,7 +396,13 @@ def render_band(
         "seam_edits": seam_edits or [],
         "gains": {},
         "bands_order": tuple(bands_order) if bands_order is not None else None,
+        "warps": warps or {},
+        "shot_of": shot_of or {},
     }
+    shot_labels_path = None
+    if shot_labels is not None:
+        shot_labels_path = _share_array(np.asarray(shot_labels))
+        payload["shot_labels_path"] = str(shot_labels_path)
     if per_worker_mb is None:
         per_worker_mb = tile_worker_mb(image_bytes)
     else:
@@ -407,6 +427,11 @@ def render_band(
             shared.unlink()
         except OSError:
             pass
+        if shot_labels_path is not None:
+            try:
+                shot_labels_path.unlink()
+            except OSError:
+                pass
 
 
 def _render_band_with_payload(
@@ -476,7 +501,7 @@ def _ms_setup(payload: dict):
         ctx["dsm_z"] = np.load(path, mmap_mode="r")
     limit = int(payload["cache_per_band"])
     ctx["images"] = {
-        band: NativeImageCache(spec["paths"], limit=limit)
+        band: NativeImageCache(spec["paths"], limit=limit, warps=spec.get("warps"))
         for band, spec in payload["bands"].items()
     }
     return ctx
@@ -493,6 +518,58 @@ def _shot_vector(views: list[int], shot_of: dict) -> np.ndarray | None:
             return None
         shots.append(int(shot))
     return np.asarray(shots, dtype=np.int64)
+
+
+def raster_shot_map(raster, shot_of: dict) -> np.ndarray:
+    """把正射标号换成曝光号。无来源处为 -1。"""
+    labels = np.asarray(raster.labels)
+    out = np.full(labels.shape, -1, np.int32)
+    if not raster.views:
+        return out
+    lut = np.array([int(shot_of.get(int(v), -1)) for v in raster.views], np.int32)
+    valid = labels >= 0
+    if valid.any():
+        idx = labels[valid].astype(np.int64)
+        ok = (idx >= 0) & (idx < lut.shape[0])
+        mapped = np.full(idx.shape, -1, np.int32)
+        mapped[ok] = lut[idx[ok]]
+        out[valid] = mapped
+    return out
+
+
+def labels_from_shot_map(shot_map: np.ndarray, dst_stack, dst_shot_of: dict) -> np.ndarray | None:
+    """按曝光号把整幅来源图搬到当前块的视角标号。
+
+    本波段没有该曝光、但有别的有效视角时，用得分最高的视角补上。
+    曝光号对不上时返回 None，调用方改回本波段图割。
+    """
+    dst_shots = _shot_vector(list(dst_stack.views), dst_shot_of)
+    if dst_shots is None or dst_shots.size == 0:
+        return None
+    order = np.argsort(dst_shots, kind="mergesort")
+    sorted_shots = dst_shots[order]
+    uniq_shots, first = np.unique(sorted_shots, return_index=True)
+    uniq_index = order[first].astype(np.int16)
+    out = np.full(shot_map.shape, -1, np.int16)
+    valid = np.asarray(shot_map) >= 0
+    if valid.any():
+        chosen = np.asarray(shot_map)[valid].astype(np.int64)
+        pos = np.searchsorted(uniq_shots, chosen)
+        pos = np.clip(pos, 0, max(len(uniq_shots) - 1, 0))
+        hit = uniq_shots[pos] == chosen
+        mapped = np.full(chosen.shape, -1, np.int16)
+        mapped[hit] = uniq_index[pos[hit]]
+        out[valid] = mapped
+    missing = out < 0
+    if missing.any():
+        scores = dst_stack.scores
+        finite = np.isfinite(scores)
+        any_valid = finite.any(axis=0)
+        fill = missing & any_valid
+        if fill.any():
+            safe = np.where(finite, scores, -np.inf)
+            out[fill] = np.argmax(safe, axis=0).astype(np.int16)[fill]
+    return out
 
 
 def transfer_seam_labels(
@@ -539,7 +616,9 @@ def transfer_seam_labels(
 
 
 def _seam_reference_index(prepared: list[tuple]) -> int | None:
-    """优先用 550nm 做拼接线。圈定过来源的波段不作为参考，避免把人工范围套到别的波段。"""
+    """按当前测区实际波段动态选择拼接线参考。圈定过来源的波段不作为参考。"""
+    from ms_mosaic.band_graph import pick_reference
+
     usable = []
     for i, (band, _spec, edits, stack) in enumerate(prepared):
         if edits or stack.pixels.shape[0] == 0:
@@ -547,8 +626,13 @@ def _seam_reference_index(prepared: list[tuple]) -> int | None:
         usable.append(i)
     if not usable:
         return None
+    names = [str(prepared[i][0]) for i in usable]
+    try:
+        ref = pick_reference(names)
+    except ValueError:
+        return usable[len(usable) // 2]
     for i in usable:
-        if "550" in str(prepared[i][0]):
+        if str(prepared[i][0]) == ref:
             return i
     return usable[len(usable) // 2]
 
@@ -624,12 +708,14 @@ def render_ms_bands(
     scratch_root: Path | str | None = None,
     seam_cfg: SeamConfig | None = None,
     seam_edits_by_band: dict | None = None,
+    warps_by_band: dict | None = None,
 ) -> dict[str, BandRaster]:
     """多光谱一次正射。同一曝光的投影和遮挡只算一次。
 
-    拼接线在参考波段（优先 550nm）上图割一次，其余波段按同一曝光号沿用，像元仍取本波段。
+    拼接线在当前测区动态选定的参考波段上图割一次，其余波段按同一曝光号沿用，像元仍取本波段。
     圈定过来源的波段单独图割。视角上限和立面层数与分波段正射相同。
     bands 的每项是 (波段名, cameras, poses, paths, shot_of)。
+    warps_by_band 给出各波段影像到 Color 像方的单应，见 band_align。
     """
     names = [name for name, *_ in bands]
     if any(name == RGB_BAND for name in names):
@@ -638,7 +724,8 @@ def render_ms_bands(
         raise ValueError("多光谱波段的内参或外方位不一致，不能共用几何")
     windows = list(grid.tiles(tile, overlap=overlap))
     any_cam = next(iter(bands[0][1].values()))
-    image_bytes = any_cam.width * any_cam.height * 2
+    warps_by_band = warps_by_band or {}
+    image_bytes = any_cam.width * any_cam.height * (4 if warps_by_band else 2)
     # 拼接线在参考波段上求一次，其余波段按曝光号沿用。
     cache_per_band = ms_cache_per_band(len(bands))
     shared = _share_array(np.asarray(dsm_z))
@@ -648,7 +735,13 @@ def render_ms_bands(
         "dsm_grid": dsm_grid,
         "band_order": names,
         "bands": {
-            name: {"cameras": cams, "poses": poses, "paths": paths, "shot_of": shot_of}
+            name: {
+                "cameras": cams,
+                "poses": poses,
+                "paths": paths,
+                "shot_of": shot_of,
+                "warps": warps_by_band.get(name) or {},
+            }
             for name, cams, poses, paths, shot_of in bands
         },
         "ortho_cfg": OrthoConfig(),

@@ -63,6 +63,42 @@ def test_quality_view_drops_raw_rows(tmp_path):
     assert "gps_rows" not in view
     assert view["input"] if False else "input" not in view
     assert view["cameras"][0]["band"] == "Color"
+    assert view["band_align_quality"] is None
+
+
+def test_quality_view_exposes_cycle_summary(tmp_path):
+    job = _job(tmp_path)
+    extras = tmp_path / "附件"
+    extras.mkdir()
+    (extras / "band_align_quality.json").write_text(
+        json.dumps(
+            {
+                "reference": "560nm",
+                "shots": 12,
+                "low_confidence": 1,
+                "residual_used": 10,
+                "residual_skipped": 2,
+                "cycle_checked": 20,
+                "cycle_over_2px": 3,
+                "cycle_max_px": 4.5,
+                "cycle_interior_over_2px": 1,
+                "cycle_interior_max_px": 1.8,
+                "cluster_residual_used": 7,
+                "decisions": {"1|840nm": {"choice": "direct"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    view = quality_view(job)
+    quality = view["band_align_quality"]
+    assert quality["reference"] == "560nm"
+    assert quality["cycle_checked"] == 20
+    assert quality["cycle_over_2px"] == 3
+    assert quality["cycle_max_px"] == 4.5
+    assert quality["cycle_interior_over_2px"] == 1
+    assert quality["cycle_interior_max_px"] == 1.8
+    assert quality["cluster_residual_used"] == 7
+    assert "decisions" not in quality
 
 
 def test_archive_original_is_only_tifs(tmp_path):

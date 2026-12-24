@@ -30,6 +30,7 @@ import { STAGE_META, STAGES, type StageId } from "../stages";
 import { downloadJson, profileFilename, serializeProfile } from "../profileExport";
 import { useAuth } from "../auth";
 import { canConfigure } from "../roles";
+import DirPicker from "../components/DirPicker";
 
 function FieldEditor({
   d,
@@ -117,10 +118,17 @@ function FieldEditor({
           value={values[d.key] || []}
           placeholder={
             d.key === "at_bands"
-              ? "留空或默认 8 项则每个波段都做空三。例：Color、800nm。必须包含 Color"
+              ? "有 Color 时默认只解 Color，且须包含 Color。没有 Color 时可只填实际波段。例：Color、800nm"
               : "可手填波长，如 510nm；留空或默认 8 项则按数据里的波段"
           }
           onChange={(v) => setValues({ ...values, [d.key]: v })}
+        />
+      ) : d.value_type === "path" && d.key !== "reuse_dsm" ? (
+        <DirPicker
+          kind={d.key === "input_dir" ? "input" : "output"}
+          value={values[d.key] ?? ""}
+          placeholder={required ? "必填" : hasDefault ? `默认 ${formatDefault(d)}` : "选填，空则自动"}
+          onChange={(path) => setValues({ ...values, [d.key]: path })}
         />
       ) : (
         <Input
@@ -232,10 +240,10 @@ export default function ProfileEditPage() {
     })();
   }, [id, isNew, nav]);
 
-  async function save() {
+  async function persist(stay: boolean) {
     if (!name.trim()) {
       message.warning("请填写模版名称");
-      return;
+      return false;
     }
     const errs = validateValues(defs, values);
     if (errs.length) {
@@ -245,34 +253,50 @@ export default function ProfileEditPage() {
       const first = defs.find((d) => map[d.key]);
       if (first) setActiveStage(first.stage_id as StageId);
       message.warning(errs[0].message);
-      return;
+      return false;
     }
     setErrors({});
     setSaving(true);
     try {
+      const body = {
+        name: name.trim(),
+        description,
+        values,
+        preset: values.preset || null,
+      };
       if (isNew) {
-        await api.createProfile({
-          name: name.trim(),
-          description,
-          values,
-          preset: values.preset || null,
-        });
-        message.success("已创建模版");
+        const created = await api.createProfile(body);
+        message.success(stay ? "已保存方案" : "已创建模版");
+        if (stay) {
+          nav(`/profiles/${created.id}/edit`, { replace: true });
+          setActiveStage(null);
+          return true;
+        }
       } else {
-        await api.updateProfile(Number(id), {
-          name: name.trim(),
-          description,
-          values,
-          preset: values.preset || null,
-        });
+        const saved = await api.updateProfile(Number(id), body);
+        const loaded = { ...values, ...(saved.values || {}) };
+        delete loaded.workers_at;
+        setValues(loaded);
+        setName(saved.name || name.trim());
+        setDescription(saved.description || "");
         message.success("已保存方案");
+        if (stay) {
+          setActiveStage(null);
+          return true;
+        }
       }
       nav("/profiles");
+      return true;
     } catch (e: any) {
       message.error(e.message);
+      return false;
     } finally {
       setSaving(false);
     }
+  }
+
+  async function save() {
+    await persist(false);
   }
 
   const stageDefs = activeStage ? grouped[activeStage] || [] : [];
@@ -404,15 +428,15 @@ export default function ProfileEditPage() {
         open={!!activeStage}
         onCancel={() => setActiveStage(null)}
         onOk={() => {
-          const stageErrs = stageDefs.filter((d) => errorMap[d.key]);
-          if (stageErrs.length) {
-            message.warning(errorMap[stageErrs[0].key]);
+          if (!allowEdit) {
+            setActiveStage(null);
             return;
           }
-          setActiveStage(null);
+          void persist(true);
         }}
         okText="完成"
         cancelText="关闭"
+        confirmLoading={saving}
         width={1080}
         styles={{ body: { maxHeight: "70vh", overflowY: "auto", paddingTop: 8 } }}
         destroyOnClose

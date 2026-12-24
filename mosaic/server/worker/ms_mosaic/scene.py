@@ -62,16 +62,30 @@ def select_at_bands(
 ) -> tuple[str, ...]:
     """空三解哪些波段。
 
-    与正射波段同一套默认：没指定，或仍是写死的 8 个名字时，数据里有的波段全部参与。
+    没指定时只解 Color。仍提交写死的 8 个旧默认名时，数据里有的波段全部参与。
     显式收成子集时必须留下 Color。没做空三的波段不提点、不匹配、不平差，
     正射外方位从 Color 迁出。
     """
-    chosen = resolve_wanted(requested, discovered)
+    if not requested:
+        if PRIMARY_BAND in discovered:
+            chosen: tuple[str, ...] = (PRIMARY_BAND,)
+        else:
+            chosen = tuple(discovered)
+    else:
+        chosen = resolve_wanted(requested, discovered)
     if not chosen:
         raise ValueError("数据里没有可做空三的波段")
     if PRIMARY_BAND in discovered and PRIMARY_BAND not in chosen:
         raise ValueError("空三波段必须包含 Color。未参与空三的波段，正射外方位从 Color 迁出")
     return chosen
+
+
+def resolve_primary_band(bands: Sequence[str]) -> str:
+    """几何主波段：有 Color 用 Color，否则用当前测区波长顺序中的第一个波段。"""
+    order = ordered_bands(bands)
+    if not order:
+        raise ValueError("没有可用的几何主波段")
+    return order[0]
 
 # GPS/IMU 先验的标准差。XMP 给出 GPSXYAccuracy=3 m、GPSZAccuracy=5 m；
 # 姿态无精度字段，按消费级云台给经验值，并在平差里用弱权。
@@ -110,8 +124,11 @@ class Block:
     def by_band(self, band: str) -> list[ImageRef]:
         return [im for im in self.images if im.band == band]
 
+    def primary_band(self) -> str:
+        return resolve_primary_band(self.band_order())
+
     def primary(self) -> list[ImageRef]:
-        return self.by_band(PRIMARY_BAND)
+        return self.by_band(self.primary_band())
 
     def camera_of(self, image: ImageRef) -> Camera:
         return self.cameras[image.band]
@@ -161,6 +178,39 @@ def usable_shots(
             continue
         keep[idx] = shot
     return keep, reasons
+
+
+def normalize_excluded_indexes(raw) -> set[int]:
+    """任务快照里的排除编号。缺省、空值和无法解析的项都丢掉。"""
+    if raw is None or raw == "":
+        return set()
+    if isinstance(raw, (str, bytes)):
+        return set()
+    out: set[int] = set()
+    try:
+        items = list(raw)
+    except TypeError:
+        return set()
+    for item in items:
+        try:
+            value = int(item)
+        except (TypeError, ValueError):
+            continue
+        if value >= 0:
+            out.add(value)
+    return out
+
+
+def apply_manual_exclude(
+    keep: Mapping[int, Shot],
+    excluded,
+) -> tuple[dict[int, Shot], int]:
+    """丢掉人工标成不用的曝光。一次曝光的全部波段一起去掉。"""
+    drop = normalize_excluded_indexes(excluded)
+    if not drop:
+        return dict(keep), 0
+    kept = {idx: shot for idx, shot in keep.items() if idx not in drop}
+    return kept, len(keep) - len(kept)
 
 
 def build_block(shots: Mapping[int, Shot], *, crs: str | None = None) -> Block:
@@ -237,19 +287,22 @@ def transfer_band(
     cameras: dict[str, Camera],
     poses: dict[int, Pose],
     band: str,
+    *,
+    aligned: bool = False,
 ) -> tuple[dict[int, Camera], dict[int, Pose], dict[int, Path]]:
     """把主波段空三得到的外方位搬到同一曝光的其他波段。
 
-    同一架次的镜头刚体固连，相对方位未知时最稳的一阶近似是：同一曝光共用
-    平台位姿，内参按主波段自标定相对初值的比例缩放焦距，并把主点偏移与畸变
-    一并迁移。完整的 RigRelatives 联合平差是下一步。S810 是 8 个镜头，
-    别的波长数也按同一规则迁移。
+    aligned 表示该波段影像读入时已配准到同一曝光的 Color 像方（band_align），
+    直接用 Color 的内参。未配准时的一阶近似是：同一曝光共用平台位姿，内参按
+    主波段自标定相对初值的比例缩放焦距，并把主点偏移与畸变一并迁移；这忽略了
+    镜头视轴差和 Color 与多光谱的曝光时差，各波段会差出十几到几十个像元。
     """
-    primary_cam = cameras[PRIMARY_BAND]
-    primary_init = block.cameras.get(PRIMARY_BAND) or Camera.initial(
-        PRIMARY_BAND, primary_cam.width, primary_cam.height, kind="rgb"
+    primary_name = block.primary_band()
+    primary_cam = cameras[primary_name]
+    primary_init = block.cameras.get(primary_name) or Camera.initial(
+        primary_name, primary_cam.width, primary_cam.height, kind="rgb" if primary_name == PRIMARY_BAND else "ms"
     )
-    if band == PRIMARY_BAND:
+    if band == primary_name or aligned:
         cam = primary_cam
     else:
         init = block.cameras[band]

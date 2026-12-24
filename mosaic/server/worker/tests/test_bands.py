@@ -29,9 +29,10 @@ def test_default_eight_names_do_not_drop_extra_wavelengths():
     assert resolve_wanted(["850nm", "510nm"], found) == ("510nm", "850nm")
 
 
-def test_at_bands_default_is_every_discovered_band():
+def test_at_bands_default_is_color_only():
     found = ("Color", "450nm", "510nm", "800nm", "850nm")
-    assert select_at_bands(None, found) == found
+    assert select_at_bands(None, found) == ("Color",)
+    assert select_at_bands([], found) == ("Color",)
     assert select_at_bands(BAND_ORDER, found) == found
 
 
@@ -46,6 +47,41 @@ def test_at_bands_without_color_is_rejected():
 
     with pytest.raises(ValueError, match="Color"):
         select_at_bands(["800nm"], ("Color", "800nm", "850nm"))
+
+
+def test_at_bands_without_color_survey_uses_available_bands():
+    found = ("560nm", "717nm", "840nm")
+    assert select_at_bands(None, found) == found
+    assert select_at_bands(["840nm"], found) == ("840nm",)
+
+
+def test_build_block_without_color_uses_first_spectral_band(monkeypatch):
+    monkeypatch.setattr("ms_mosaic.scene.image_size", lambda _path: (8, 6))
+    image = Path("frame.tif")
+    pos = Pos(
+        lon=114.05,
+        lat=22.54,
+        alt_m=120.0,
+        yaw_deg=10.0,
+        pitch_deg=-89.0,
+        roll_deg=0.2,
+        agl_m=90.0,
+    )
+    shot = Shot(index=1, pos=pos, role="D")
+    for band, wl in (("840nm", 840), ("560nm", 560), ("717nm", 717)):
+        shot.ms[band] = FileRecord(
+            path=image,
+            index=1,
+            band=band,
+            role="D",
+            kind="ms",
+            wavelength_nm=wl,
+            pos=pos,
+        )
+    block = build_block({1: shot})
+    assert block.band_order() == ("560nm", "717nm", "840nm")
+    assert block.primary_band() == "560nm"
+    assert [im.group for im in block.images] == [0, 1, 2]
 
 
 def test_build_block_keeps_wavelengths_outside_s810(monkeypatch):

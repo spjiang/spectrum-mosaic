@@ -14,6 +14,14 @@ const FIGURE_LABEL: Record<string, string> = {
   overlap: "重叠度",
 };
 
+const ALIGN_STATUS: Record<string, string> = {
+  passed: "通过",
+  warning: "需关注",
+  failed: "未通过",
+  insufficient_evidence: "证据不足",
+  not_applicable: "不适用",
+};
+
 function num(value: number | null | undefined, digits = 2) {
   if (value == null || Number.isNaN(value)) return "—";
   return value.toFixed(digits);
@@ -179,6 +187,62 @@ export default function QualityPage() {
               { title: "焦距（像素）", dataIndex: "f", render: (value: number | null) => num(value, 1) },
             ]}
           />
+          {view.band_manifest?.bands?.length ? (
+            <>
+              <Typography.Title level={5}>实际识别波段</Typography.Title>
+              <Typography.Paragraph type="secondary">
+                几何主波段：{view.band_manifest.geometry_primary || "—"}
+                {view.channel_alignment?.reference ? `　配准参考：${view.channel_alignment.reference}` : ""}
+                {view.band_align_quality?.cycle_checked != null
+                  ? `　闭环检查 ${view.band_align_quality.cycle_checked} 组，超过 2 像素 ${view.band_align_quality.cycle_over_2px ?? 0} 组，最大 ${num(view.band_align_quality.cycle_max_px, 3)} 像素${
+                      view.band_align_quality.cycle_interior_max_px != null
+                        ? `，内部网格最大 ${num(view.band_align_quality.cycle_interior_max_px, 3)} 像素`
+                        : ""
+                    }${
+                      view.band_align_quality.cluster_residual_used != null
+                        ? `，簇残差采用 ${view.band_align_quality.cluster_residual_used} 次曝光`
+                        : ""
+                    }`
+                  : ""}
+              </Typography.Paragraph>
+              <Table
+                size="small"
+                pagination={false}
+                rowKey={(row) => `${row.group_index}-${row.name}`}
+                dataSource={view.band_manifest.bands}
+                columns={[
+                  { title: "组号", dataIndex: "group_index" },
+                  { title: "波段", dataIndex: "name" },
+                  { title: "中心波长", dataIndex: "center_wavelength_nm", render: (value: number | null) => (value == null ? "—" : `${value} nm`) },
+                  { title: "类型", dataIndex: "role", render: (value: string | null) => value || "—" },
+                ]}
+              />
+            </>
+          ) : null}
+          {view.channel_alignment ? (
+            <>
+              <Typography.Title level={5}>通道对齐检查</Typography.Title>
+              <Typography.Paragraph type="secondary">
+                状态：{ALIGN_STATUS[view.channel_alignment.status || ""] || view.channel_alignment.status || "—"}
+                {view.channel_alignment.failed_comparisons?.length ? `　未通过：${view.channel_alignment.failed_comparisons.join("、")}` : ""}
+                {view.channel_alignment.warning_comparisons?.length ? `　需关注：${view.channel_alignment.warning_comparisons.join("、")}` : ""}
+              </Typography.Paragraph>
+              <Table
+                size="small"
+                pagination={false}
+                rowKey="name"
+                dataSource={view.channel_alignment.comparisons || []}
+                columns={[
+                  { title: "比较", dataIndex: "name" },
+                  { title: "可测窗口", dataIndex: "count" },
+                  { title: "中位偏差", dataIndex: "median", render: (value: number | null) => num(value, 3) },
+                  { title: "P95", dataIndex: "p95", render: (value: number | null) => num(value, 3) },
+                  { title: "P99", dataIndex: "p99", render: (value: number | null) => num(value, 3) },
+                  { title: "确认超过 2 像素", dataIndex: "confirmed_over_2px" },
+                ]}
+              />
+            </>
+          ) : null}
           {view.histogram?.length ? (
             <>
               <Typography.Title level={5}>照片定位差值分布（%）</Typography.Title>

@@ -9,6 +9,11 @@ NAME_RE = re.compile(
     r"^MAX_(\d+)_(Color|(?P<wl>\d+)nm)_(?P<role>[DWRdw])\.(?P<ext>jpg|jpeg|tif|tiff)$",
     re.IGNORECASE,
 )
+# 通用多光谱命名：曝光号与 Color / 波长作为独立字段，角色可缺省为 D。
+GENERIC_NAME_RE = re.compile(
+    r"^(?:.*[_-])?(?P<idx>\d+)[_-](?P<band>Color|\d+nm)(?:[_-](?P<role>[DWRdw]))?\.(?P<ext>jpg|jpeg|tif|tiff)$",
+    re.IGNORECASE,
+)
 XMP_RE = {
     "yaw": re.compile(r"<Camera:Yaw>([^<]+)</Camera:Yaw>"),
     "pitch": re.compile(r"<Camera:Pitch>([^<]+)</Camera:Pitch>"),
@@ -63,29 +68,42 @@ class Shot:
     role: str = "D"
 
 
-def parse_filename(path: Path) -> FileRecord | None:
-    m = NAME_RE.match(path.name)
-    if not m:
-        return None
-    index = int(m.group(1))
-    role = m.group("role").upper()
-    wl = m.group("wl")
-    if wl:
+def _record_from_parts(path: Path, index: int, band: str, role: str) -> FileRecord:
+    role = role.upper()
+    if band.lower() == "color":
         return FileRecord(
             path=path,
             index=index,
-            band=f"{int(wl)}nm",
+            band="Color",
             role=role,
-            kind="ms",
-            wavelength_nm=int(wl),
+            kind="rgb",
+            wavelength_nm=None,
         )
+    wavelength = int(band[:-2])
     return FileRecord(
         path=path,
         index=index,
-        band="Color",
+        band=f"{wavelength}nm",
         role=role,
-        kind="rgb",
-        wavelength_nm=None,
+        kind="ms",
+        wavelength_nm=wavelength,
+    )
+
+
+def parse_filename(path: Path) -> FileRecord | None:
+    matched = NAME_RE.match(path.name)
+    if matched:
+        wavelength = matched.group("wl")
+        band = f"{int(wavelength)}nm" if wavelength else "Color"
+        return _record_from_parts(path, int(matched.group(1)), band, matched.group("role"))
+    generic = GENERIC_NAME_RE.match(path.name)
+    if generic is None:
+        return None
+    return _record_from_parts(
+        path,
+        int(generic.group("idx")),
+        generic.group("band"),
+        generic.group("role") or "D",
     )
 
 

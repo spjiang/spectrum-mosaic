@@ -511,6 +511,56 @@ export type QualityView = {
   cameras?: { band: string; group?: number | null; n_images: number | null; n_registered: number | null; rms_px: number | null; width: number | null; height: number | null; f: number | null }[];
   histogram?: { label: string; error: number | null; dx: number | null; dy: number | null; dz: number | null }[];
   figures?: string[];
+  channel_alignment?: {
+    status?: string | null;
+    reference?: string | null;
+    failed_comparisons?: string[];
+    warning_comparisons?: string[];
+    comparisons?: { name: string; count: number | null; median: number | null; p95: number | null; p99: number | null; confirmed_over_2px: number | null }[];
+  } | null;
+  band_manifest?: {
+    geometry_primary?: string | null;
+    bands?: { name: string; group_index: number | null; center_wavelength_nm: number | null; role?: string | null }[];
+  } | null;
+  band_align_quality?: {
+    reference?: string | null;
+    shots?: number | null;
+    low_confidence?: number | null;
+    residual_used?: number | null;
+    residual_skipped?: number | null;
+    cycle_checked?: number | null;
+    cycle_over_2px?: number | null;
+    cycle_max_px?: number | null;
+    cycle_interior_over_2px?: number | null;
+    cycle_interior_max_px?: number | null;
+    cluster_residual_used?: number | null;
+  } | null;
+};
+
+export type FrameShot = {
+  index: number;
+  bands: string[];
+  lat: number | null;
+  lon: number | null;
+  alt_m: number | null;
+  agl_m: number | null;
+  yaw_deg: number | null;
+  has_pos: boolean;
+  line_id: number | null;
+};
+
+export type FrameShotScan = {
+  input_dir: string;
+  camera_source: string;
+  camera_label: string;
+  camera_detected: boolean;
+  n_shots: number;
+  n_with_pos: number;
+  shots: FrameShot[];
+  excluded_shot_indexes: number[];
+  locked: boolean;
+  lock_reason: string | null;
+  can_edit: boolean;
 };
 
 export const api = {
@@ -573,6 +623,46 @@ export const api = {
   jobs: () => request<any[]>("/api/jobs"),
   job: (id: string) => request<any>(`/api/jobs/${id}`),
   createJob: (body: any) => request("/api/jobs", { method: "POST", body: JSON.stringify(body) }),
+  frameDirs: (path = "", kind: "input" | "output" = "input") =>
+    request<{
+      path: string;
+      parent: string | null;
+      root: string;
+      dirs: { name: string; path: string; has_children: boolean }[];
+      files: { name: string; path: string }[];
+      n_files: number;
+      truncated: boolean;
+      files_truncated: boolean;
+    }>(`/api/frame/dirs?path=${encodeURIComponent(path)}&kind=${encodeURIComponent(kind)}`),
+  frameShots: (inputDir: string) =>
+    request<FrameShotScan>(`/api/frame/shots?input_dir=${encodeURIComponent(inputDir)}`),
+  frameShotSummary: (inputDir: string) =>
+    request<{ input_dir: string; n_excluded: number; excluded_shot_indexes: number[] }>(
+      `/api/frame/shots/summary?input_dir=${encodeURIComponent(inputDir)}`,
+    ),
+  saveFrameExclusions: (inputDir: string, shotIndexes: number[]) =>
+    request<{ input_dir: string; excluded_shot_indexes: number[]; n_excluded: number }>(
+      "/api/frame/shots/exclusions",
+      { method: "PUT", body: JSON.stringify({ input_dir: inputDir, shot_indexes: shotIndexes }) },
+    ),
+  frameShotPreview: async (inputDir: string, shotIndex: number, band = "Color", maxSide = 160) => {
+    const headers = new Headers();
+    const token = getToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    const query = new URLSearchParams({
+      input_dir: inputDir,
+      shot_index: String(shotIndex),
+      band,
+      max_side: String(maxSide),
+    });
+    const res = await fetch(`/api/frame/shots/preview?${query.toString()}`, { headers });
+    if (res.status === 401) {
+      redirectToLogin();
+      return new Promise<Blob>(() => {});
+    }
+    if (!res.ok) throw new Error(readError(await res.text(), "航片预览失败"));
+    return res.blob();
+  },
   nativeGsd: (inputDir: string, camera?: { source?: string | null; pixelSizeUm?: number | null }) => {
     const q = new URLSearchParams({ input_dir: inputDir });
     if (camera?.source) q.set("camera_source", camera.source);
@@ -581,6 +671,7 @@ export const api = {
       native_gsd_m: number;
       n_samples: number;
       n_color?: number;
+      n_shots?: number;
       width?: number;
       height?: number;
       n_ms_bands?: number;
@@ -923,6 +1014,17 @@ export const api = {
   pushbroomDeleteScheme: (id: string) =>
     request<{ ok: boolean }>(`/api/pushbroom/schemes/${id}`, { method: "DELETE" }),
   pushbroomStatus: () => request<PushbroomStatus>("/api/pushbroom/status"),
+  pushbroomDirs: (path = "") =>
+    request<{
+      path: string;
+      parent: string | null;
+      root: string;
+      dirs: { name: string; path: string; has_children: boolean }[];
+      files: { name: string; path: string }[];
+      n_files: number;
+      truncated: boolean;
+      files_truncated: boolean;
+    }>(`/api/pushbroom/dirs?path=${encodeURIComponent(path)}`),
   pushbroomFlights: () =>
     request<{ input_root: string; output_root: string; items: PushbroomFlightItem[] }>("/api/pushbroom/flights"),
   pushbroomHideFlight: (inputDir: string) =>

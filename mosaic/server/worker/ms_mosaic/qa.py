@@ -12,7 +12,7 @@ import numpy as np
 from ms_mosaic.camera import Camera, Pose, wrap_yaw_deg, ypr_from_rotation
 from ms_mosaic.grid import Grid
 from ms_mosaic.matching import PairMatches
-from ms_mosaic.scene import PRIMARY_BAND, Block, transfer_band
+from ms_mosaic.scene import Block, transfer_band
 
 GPS_BIN_EDGES = tuple(range(-6, 20, 2))
 YAW_TURN_DEG = 40.0
@@ -461,7 +461,7 @@ def build_quality_payload(
     strips_idx = split_strips(strip_ids, centers, yaws) if strip_ids else []
     strip_names = [[names[i] for i in strip] for strip in strips_idx]
 
-    primary_cam = at.cameras.get(PRIMARY_BAND) or next(iter(at.cameras.values()), None)
+    primary_cam = at.cameras.get(block.primary_band()) or next(iter(at.cameras.values()), None)
     color_cams = (
         {i: primary_cam for i in strip_ids} if primary_cam is not None else {}
     )
@@ -524,7 +524,7 @@ def build_quality_payload(
     # GPS 仅已注册影像（商业参考点 1888 = 已注册数）
     poses_gps: dict[int, Pose] = {i: at.poses[i] for i in registered if i in at.poses}
     for band in block.band_order():
-        if band == PRIMARY_BAND:
+        if band == block.primary_band():
             continue
         missing = [im.index for im in block.by_band(band) if im.index in registered and im.index not in poses_gps]
         if not missing:
@@ -590,7 +590,7 @@ def build_quality_payload(
             "max_tilt_deg": 60,
         },
         "cameras": cameras_info,
-        "primary_band": "组0-",
+        "primary_band": block.primary_band(),
         "features": {
             "n_keypoints": int(kp_vals.sum()) if kp_vals.size else 0,
             "max_keypoints": max_kp,

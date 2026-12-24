@@ -228,6 +228,30 @@ def products_dir(job: JobRun) -> Path | None:
     return None
 
 
+def _manifest_labels(folder: Path) -> dict[int, str]:
+    candidates = [
+        folder / "band_manifest.json",
+        folder.parent / "附件" / "band_manifest.json",
+        folder.parent / "band_manifest.json",
+    ]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        found: dict[int, str] = {}
+        for item in payload.get("bands") or []:
+            try:
+                found[int(item.get("group_index"))] = str(item.get("name") or item.get("band_id"))
+            except (TypeError, ValueError):
+                continue
+        if found:
+            return found
+    return {}
+
+
 def band_labels(job: JobRun) -> dict[int, str]:
     text = read_run_log(getattr(job, "output_dir", None), getattr(job, "log_dir", None))
     found: dict[int, str] = {}
@@ -249,7 +273,12 @@ def list_bands(job: JobRun) -> list[dict[str, Any]]:
         if not match:
             continue
         index = int(match.group(1))
-        label = labels.get(index) or (DEFAULT_LABELS[index] if index < len(DEFAULT_LABELS) else f"波段 {index}")
+        label = labels.get(index)
+        if not label:
+            manifest = _manifest_labels(folder)
+            label = manifest.get(index)
+        if not label:
+            label = DEFAULT_LABELS[index] if index < len(DEFAULT_LABELS) else f"波段 {index}"
         rows.append({"id": f"group{index}", "index": index, "label": label, "path": path})
     rows.sort(key=lambda item: item["index"])
     return rows

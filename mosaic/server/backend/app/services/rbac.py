@@ -8,6 +8,7 @@ RBAC_KEY = "rbac_menus"
 ROLES = ("admin", "configurator", "executor", "viewer")
 MENU_KEYS = (
     "execute",
+    "cull",
     "incremental",
     "pushbroom_workbench",
     "pushbroom_guide",
@@ -42,6 +43,7 @@ DEFAULT_MENUS: dict[str, list[str]] = {
     "configurator": ["profiles", "jobs", "seam", "settings", "inspect", "cli", "pushbroom_params", "pushbroom_schemes"],
     "executor": [
         "execute",
+        "cull",
         "incremental",
         "pushbroom_workbench",
         "pushbroom_guide",
@@ -74,13 +76,16 @@ def _ensure_public(keys: list[str]) -> list[str]:
     # 能新建处理的角色同时看到增量拼图。已保存的菜单里没有这项时补上。
     if "execute" in out and "incremental" not in out:
         out.append("incremental")
+    # 能提交框幅任务的角色同时看到照片删减。
+    if "execute" in out and "cull" not in out:
+        out.append("cull")
     return out
 
 
 SEEDED_KEY = "rbac_menus_seeded"
 # 后加的菜单：已保存过菜单的角色只要能新建处理，升级时补一次。
 # 之后管理员在角色页去掉也不会再被补回。
-GRANT_WITH_EXECUTE = ("pushbroom_workbench", "pushbroom_guide")
+GRANT_WITH_EXECUTE = ("pushbroom_workbench", "pushbroom_guide", "cull")
 
 
 def seed_new_menus(db: Session) -> list[str]:

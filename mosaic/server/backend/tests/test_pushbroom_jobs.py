@@ -228,6 +228,41 @@ def test_non_admin_uses_own_directories():
     assert svc.roots_for(user, Settings(), admin=True) == ("/data/input/pushbroom", "/data/output/pushbroom")
 
 
+def test_browse_input_dirs_lists_only_the_flight_root(tmp_path):
+    root = tmp_path / "pushbroom"
+    flight = root / "FigSpec_A"
+    flight.mkdir(parents=True)
+    (flight / "FigSpec_A.hdr").write_text("hdr", encoding="utf-8")
+    (root / "FigSpec_B").mkdir()
+    (tmp_path / "other").mkdir()
+
+    listed = svc.browse_input_dirs("", str(root), Settings(data_roots=str(tmp_path)))
+    assert listed["path"] == str(root)
+    assert listed["root"] == str(root)
+    assert [item["name"] for item in listed["dirs"]] == ["FigSpec_A", "FigSpec_B"]
+
+    nested = svc.browse_input_dirs(str(flight), str(root), Settings(data_roots=str(tmp_path)))
+    assert nested["parent"] == str(root)
+    assert [item["name"] for item in nested["files"]] == ["FigSpec_A.hdr"]
+
+    missing = svc.browse_input_dirs(str(root / "FigSpec_xxx"), str(root), Settings(data_roots=str(tmp_path)))
+    assert missing["path"] == str(root)
+
+    with pytest.raises(HTTPException) as outside:
+        svc.browse_input_dirs(str(tmp_path / "other"), str(root), Settings(data_roots=str(tmp_path)))
+    assert outside.value.status_code == 400
+    with pytest.raises(HTTPException):
+        svc.browse_input_dirs(str(root / ".." / "other"), str(root), Settings(data_roots=str(tmp_path)))
+
+
+def test_browse_input_dirs_returns_empty_when_own_root_missing(tmp_path):
+    root = tmp_path / "trial1"
+    listed = svc.browse_input_dirs("", str(root), Settings(data_roots=str(tmp_path)))
+    assert listed["path"] == str(root)
+    assert listed["dirs"] == []
+    assert listed["files"] == []
+
+
 def test_download_ticket_round_trip_and_is_not_a_login_token():
     settings = Settings(jwt_secret="k" * 32)
     job_id = uuid.uuid4()

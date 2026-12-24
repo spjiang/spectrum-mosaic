@@ -68,6 +68,29 @@ def assert_input_allowed(input_dir: str, input_root: str, settings: Settings) ->
     return inp
 
 
+def browse_input_dirs(path: str, input_root: str, settings: Settings) -> dict[str, Any]:
+    """列出当前账号可用的架次目录。目标还不存在时，回到权限根下最近一层已有目录。"""
+    from app.services.frame_shots import empty_browse_listing, list_browse_dirs, nearest_existing_browse_dir
+
+    root = Path(input_root)
+    target = (path or "").strip() or str(root)
+    if ".." in Path(target).parts:
+        raise HTTPException(400, "架次目录不能包含 ..")
+    target_text = target.rstrip("/")
+    root_text = str(root).rstrip("/")
+    if target_text != root_text and not target_text.startswith(root_text + "/"):
+        raise HTTPException(400, f"架次目录只能使用 {input_root} 及其子目录")
+    roots = [Path(r).expanduser() for r in settings.data_root_list()]
+    if roots and not any(target_text == str(r).rstrip("/") or target_text.startswith(str(r).rstrip("/") + "/") for r in roots):
+        raise HTTPException(400, f"路径必须位于 DATA_ROOTS 下: {settings.data_roots}")
+    if not root.is_dir():
+        if target_text != root_text:
+            raise HTTPException(400, "目录不存在")
+        return empty_browse_listing(root)
+    resolved = nearest_existing_browse_dir(Path(target), root)
+    return list_browse_dirs(resolved, browse_root=root)
+
+
 def append_log(db: Session, job_id: uuid.UUID, message: str, *, level: str = "info", commit: bool = True) -> None:
     db.add(PushbroomJobLog(job_id=job_id, message=message, level=level, created_at=_utcnow()))
     if commit:

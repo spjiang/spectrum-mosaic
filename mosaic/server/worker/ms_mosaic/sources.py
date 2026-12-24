@@ -4,7 +4,7 @@
 「pitch=-90 为正下视」。各相机在命名、姿态写法、焦距和高程上的差异都在这里处理，
 后面的流程不分相机。
 
-- MAX 多光谱相机：``MAX_<编号>_<Color|波长nm>_<D|W|R>.jpg/tif``，读法见 catalog。
+- 多光谱相机：``MAX_<编号>_<Color|波长nm>_<D|W|R>.jpg/tif``，以及 ``<前缀><曝光号>_<Color|波长nm>[_D|W|R].jpg/tif``，读法见 catalog。
 - Wayho VEN 系列 RGB 相机：``<编号>.tif``，三通道 8 位，XMP 用 Pix4D Camera 命名空间。
 """
 
@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ms_mosaic.catalog import (
-    NAME_RE,
     FileRecord,
     Pos,
     Shot,
@@ -24,6 +23,7 @@ from ms_mosaic.catalog import (
     _xmp_matches,
     _xyz_from_exif_gps,
     group_shots,
+    parse_filename,
     scan_directory,
 )
 
@@ -32,7 +32,7 @@ MAX_MS = "max_ms"
 WAYHO_RGB = "wayho_rgb"
 CAMERA_SOURCES = (AUTO, MAX_MS, WAYHO_RGB)
 SOURCE_LABELS = {
-    MAX_MS: "MAX 多光谱相机",
+    MAX_MS: "多光谱相机",
     WAYHO_RGB: "Wayho VEN 系列 RGB 相机",
 }
 
@@ -139,9 +139,9 @@ def _is_wayho(path: Path) -> bool:
 
 
 def detect_source(root: Path) -> str:
-    """按目录里的文件认相机。MAX 命名优先；序号命名再看 XMP 型号或 EXIF 厂商。"""
+    """按目录里的文件认相机。多光谱命名优先；序号命名再看 XMP 型号或 EXIF 厂商。"""
     files = sorted(p for p in Path(root).iterdir() if p.is_file())
-    if any(NAME_RE.match(p.name) for p in files):
+    if any(parse_filename(p) is not None for p in files):
         return MAX_MS
     numbered = [p for p in files if SEQ_NAME_RE.match(p.name)]
     if numbered:
@@ -153,7 +153,8 @@ def detect_source(root: Path) -> str:
         )
     raise ValueError(
         f"{root} 里没有可识别的航片。支持的命名："
-        "MAX 多光谱相机 MAX_<编号>_<Color|波长nm>_<D|W|R>.jpg/tif；"
+        "多光谱相机 MAX_<编号>_<Color|波长nm>_<D|W|R>.jpg/tif，"
+        "或 <曝光号>_<Color|波长nm>[_D|W|R].jpg/tif；"
         "Wayho VEN 系列 RGB 相机 <编号>.tif"
     )
 

@@ -65,6 +65,12 @@ def test_detect_max_by_file_name(tmp_path: Path):
     assert detect_source(tmp_path) == MAX_MS
 
 
+def test_detect_generic_multispectral_name(tmp_path: Path):
+    (tmp_path / "IMG_0003_560nm.tif").write_bytes(b"")
+    (tmp_path / "IMG_0003_840nm.tif").write_bytes(b"")
+    assert detect_source(tmp_path) == MAX_MS
+
+
 def test_detect_unknown_numbered_camera_asks_for_type(tmp_path: Path):
     root = tmp_path / "x"
     root.mkdir()
@@ -74,7 +80,7 @@ def test_detect_unknown_numbered_camera_asks_for_type(tmp_path: Path):
 
 
 def test_detect_empty_dir_lists_supported_naming(tmp_path: Path):
-    with pytest.raises(ValueError, match="MAX_<编号>"):
+    with pytest.raises(ValueError, match="曝光号"):
         detect_source(tmp_path)
 
 
@@ -136,7 +142,7 @@ def test_max_index_limits_wayho_scan(tmp_path: Path):
 
 
 def test_forcing_wrong_source_reports_empty(tmp_path: Path):
-    with pytest.raises(ValueError, match="MAX 多光谱相机"):
+    with pytest.raises(ValueError, match="多光谱相机"):
         scan_input(_wayho_dir(tmp_path), camera_source=MAX_MS)
 
 

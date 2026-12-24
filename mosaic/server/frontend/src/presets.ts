@@ -13,7 +13,7 @@ export const RUN_MODE_OPTIONS = [
 
 export const CAMERA_SOURCE_OPTIONS = [
   { value: "auto", label: "自动识别" },
-  { value: "max_ms", label: "MAX 多光谱相机" },
+  { value: "max_ms", label: "多光谱相机" },
   { value: "wayho_rgb", label: "Wayho VEN 系列 RGB 相机" },
 ] as const;
 

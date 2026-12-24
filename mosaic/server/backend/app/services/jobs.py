@@ -300,6 +300,9 @@ def create_job(
     detach_derived_dirs(snap, original_out)
     snap["input_dir"] = input_dir
     snap["output_dir"] = output_dir
+    from app.services.frame_shots import load_excluded_indexes
+
+    snap["excluded_shot_indexes"] = load_excluded_indexes(db, input_dir)
     # 模版默认值不改已经写好的 dsm_gsd；只有倍数、还没写成 GSD 时按航片补上。
     if needs_resolution_choice(params, snap):
         apply_resolution_choice(snap, input_dir, settings)

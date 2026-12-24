@@ -34,11 +34,11 @@ from ms_mosaic.at import calibration_stages
 from ms_mosaic.scene import (
     MIN_AGL_M,
     MAX_TILT_DEG,
-    PRIMARY_BAND,
     SIGMA_ATTITUDE_DEG,
     SIGMA_XY_M,
     SIGMA_Z_M,
     Block,
+    apply_manual_exclude,
     build_block,
     select_at_bands,
     usable_shots,
@@ -376,6 +376,7 @@ def run_sparse(
     max_tilt_deg: float = MAX_TILT_DEG,
     drop_white_panel: bool = True,
     require_pos: bool = True,
+    excluded_shot_indexes=None,
     sigma_xy_m: float = SIGMA_XY_M,
     sigma_z_m: float = SIGMA_Z_M,
     sigma_attitude_deg: float = SIGMA_ATTITUDE_DEG,
@@ -388,7 +389,7 @@ def run_sparse(
     log=lambda *_: None,
     on_catalog_done=None,
 ) -> SparseResult:
-    """稀疏重建（特征/匹配/空三）。默认每个波长一组；at_bands 可收成子集。输入目录只读。"""
+    """稀疏重建（特征/匹配/空三）。默认只解 Color；at_bands 可改成别的子集。输入目录只读。"""
     timings: dict[str, float] = {}
     t0 = time.perf_counter()
 
@@ -409,6 +410,10 @@ def run_sparse(
         drop_white_panel=drop_white_panel,
         require_pos=require_pos,
     )
+    keep, n_manual = apply_manual_exclude(keep, excluded_shot_indexes)
+    reasons["manual_exclude"] = n_manual
+    if not keep:
+        raise ValueError("全部曝光都被标成不用，或被自动规则去掉")
     if max_frames is not None:
         keys = sorted(keep)[: int(max_frames)]
         keep = {k: keep[k] for k in keys}
@@ -422,7 +427,7 @@ def run_sparse(
     if tuple(at_order) != block.band_order():
         log(
             f"空三只解 {'/'.join(at_order)}，{len(images)} 张。"
-            "未列入的波段不做特征、匹配和平差，正射外方位从 Color 迁出"
+            f"未列入的波段不做特征、匹配和平差，正射外方位从 {block.primary_band()} 迁出"
         )
     else:
         log(f"空三波段 {len(at_order)} 个：{'/'.join(at_order)}")
@@ -569,7 +574,7 @@ def run_sparse(
     log(f"空三 {timings['at']:.1f}s，稀疏重建合计 {timings['total']:.1f}s")
 
     # 密集/GSD 仍取主波段内参；缺 Color 时退回任一已解相机
-    primary_cam = at.cameras.get(PRIMARY_BAND) or next(iter(at.cameras.values()))
+    primary_cam = at.cameras.get(block.primary_band()) or next(iter(at.cameras.values()))
     return SparseResult(
         block=block,
         at=at,
