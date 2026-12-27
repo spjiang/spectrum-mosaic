@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from ms_mosaic.band_align import estimate_alignment, plausible, warp_to_color
+from ms_mosaic.band_align import _log_pool_progress, estimate_alignment, plausible, warp_to_color
 from ms_mosaic.camera import Camera, Pose
 from ms_mosaic.ortho import NativeImageCache
 from ms_mosaic.scene import Block, ImageRef, transfer_band
@@ -119,6 +119,76 @@ def test_large_but_reliable_shift_is_kept_after_review(tmp_path):
     p = al.homographies[index[(3, "450nm")]] @ centre
     np.testing.assert_allclose(p[:2] / p[2], centre[:2] + [30.0 - 20.0, -18.0 - 15.0], atol=0.6)
     assert (tmp_path / "band_align_quality.json").is_file()
+
+
+def test_weak_color_match_keeps_this_shot_homography_not_neighbor(tmp_path):
+    """本曝光 Color 单应几何可用时，即使复核偏弱，也不能改用邻近曝光。"""
+    import json
+
+    from ms_mosaic.band_align import _cache_key
+
+    shots, index = _write_shots(tmp_path)
+    cache_path = tmp_path / "align.json"
+    first = estimate_alignment(shots, index, (W, H), workers=1, cache_path=cache_path)
+    assert first is not None
+    payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    usable = {s: p for s, p in shots.items() if "Color" in p and "550nm" in p}
+    assert payload["key"] == _cache_key(usable, "550nm", None)
+    quality = payload["shots"]["0"].setdefault("quality", {}).setdefault("Color", {})
+    quality["holdout_n"] = 40
+    quality["holdout_p90"] = 3.4
+    quality.setdefault("cells", 12)
+    quality.setdefault("hull", 0.8)
+    quality.setdefault("unique_dst", 0.99)
+    quality.setdefault("forward_backward", 0.0)
+    cache_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    again = estimate_alignment(shots, index, (W, H), workers=1, cache_path=cache_path)
+    assert again is not None
+    assert 0 not in again.borrowed
+    centre = np.array([W / 2.0, H / 2.0, 1.0])
+    Hm = again.homographies[index[(0, "550nm")]]
+    p = Hm @ centre
+    cx, cy = COLOR[0]
+    np.testing.assert_allclose(p[:2] / p[2], centre[:2] + [-cx, -cy], atol=0.6)
+
+
+def test_color_match_keeps_own_homography_when_holdout_is_slightly_over_ms_limit():
+    from ms_mosaic.band_align import _color_accept_ok
+
+    size = (2048, 1536)
+    H = np.array([[1.0, 0.0, 12.0], [0.0, 1.0, -8.0], [0.0, 0.0, 1.0]])
+    quality = {
+        "unique_dst": 0.99,
+        "forward_backward": 0.0,
+        "cells": 12,
+        "hull": 0.8,
+        "holdout_n": 160,
+        "holdout_p90": 2.6,
+    }
+    assert _color_accept_ok(H, 400, quality, size)
+    quality["holdout_p90"] = 3.4
+    assert not _color_accept_ok(H, 400, quality, size)
+
+
+def test_direct_match_near_median_still_needs_spread_review():
+    from ms_mosaic.band_align import _direct_accept_ok
+
+    size = (2048, 1536)
+    H = np.array([[1.0, 0.0, 5.0], [0.0, 1.0, -3.0], [0.0, 0.0, 1.0]])
+    weak = {
+        "unique_dst": 0.99,
+        "forward_backward": 0.0,
+        "cells": 2,
+        "hull": 0.05,
+        "ratio": 0.9,
+        "p90": 1.0,
+        "holdout_n": 40,
+        "holdout_p90": 1.0,
+    }
+    assert not _direct_accept_ok(H, 80, weak, size)
+    strong = dict(weak, cells=12, hull=0.8)
+    assert _direct_accept_ok(H, 80, strong, size)
 
 
 def test_degenerate_match_is_not_treated_as_reliable():
@@ -299,6 +369,49 @@ def test_cycle_check_counts_inconsistent_bridge():
     assert max_gap > 3.0
     assert interior_over == 1
     assert interior_max > 3.0
+
+
+def test_pool_progress_logs_first_every_ten_and_last():
+    lines = []
+    for done in range(1, 26):
+        _log_pool_progress(lines.append, "波段配准：局部残差", done, 25)
+    assert lines == [
+        "波段配准：局部残差 1/25",
+        "波段配准：局部残差 10/25",
+        "波段配准：局部残差 20/25",
+        "波段配准：局部残差 25/25",
+    ]
+
+
+def test_source_film_small_window_report_flags_local_shift():
+    import cv2
+
+    from ms_mosaic.band_align import inspect_source_alignment
+
+    rng = np.random.default_rng(4)
+    ref = rng.random((512, 512)).astype(np.float32)
+    ref = cv2.GaussianBlur(ref, (0, 0), 1.6)
+    for _ in range(80):
+        x, y = rng.integers(0, 512, size=2)
+        cv2.circle(ref, (int(x), int(y)), int(rng.integers(4, 16)), float(rng.random()), -1)
+    ref = ref * 40000 + 1000
+    shifted = ref.copy()
+    shifted[128:320, 128:320] = np.roll(ref[128:320, 128:320], 6, axis=1)
+    report = inspect_source_alignment(
+        {"550nm": ref, "650nm": shifted, "Color": np.dstack([ref, ref, ref])},
+        "550nm",
+        "Color",
+    )
+    assert report["650nm"]["confirmed_over_2px"] >= 1
+    assert report["650nm"]["max_confirmed_px"] > 2.0
+
+
+def test_residual_skip_reason_is_recorded_when_color_texture_is_missing():
+    from ms_mosaic.band_align import residual_skip_reason
+
+    reason = residual_skip_reason(None, None, used=False)
+    assert reason
+    assert "残差" in reason or "纹理" in reason or "跳过" in reason
 
 
 def test_transfer_band_aligned_uses_color_camera():

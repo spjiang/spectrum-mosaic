@@ -8,7 +8,13 @@ import pytest
 rasterio = pytest.importorskip("rasterio")
 from rasterio.transform import from_origin
 
-from ms_mosaic.band_alignment_qa import check_channel_alignment, is_confirmed_shift, plan_comparisons
+from ms_mosaic.band_alignment_qa import (
+    _window_origins,
+    check_channel_alignment,
+    compare_source_maps,
+    is_confirmed_shift,
+    plan_comparisons,
+)
 
 
 def _texture(seed: int, size: int = 512) -> np.ndarray:
@@ -142,6 +148,117 @@ def test_feature_agreement_confirms_large_shift_when_ncc_score_is_moderate():
         "ncc_score": 0.366,
         "feature_shift_px": 7.6,
         "feature_matches": 630,
+    }
+    assert is_confirmed_shift(item) is True
+
+
+def test_small_window_confirmed_shift_fails_status(tmp_path):
+    base = _texture(7, size=512)
+    shifted = base.copy()
+    # 只在局部错开，384 窗口平均后可能看不出来，128 窗口应抓住
+    shifted[40:168, 40:168] = np.roll(base[40:168, 40:168], 4, axis=1)
+    _write(tmp_path / "ref.tif", base)
+    _write(tmp_path / "band.tif", shifted)
+    report = check_channel_alignment({"550nm": tmp_path / "ref.tif", "650nm": tmp_path / "band.tif"})
+    assert report["status"] == "failed"
+    assert report.get("small_window_px") == 128
+
+
+def test_low_measurable_ratio_cannot_pass(tmp_path):
+    blank = np.zeros((512, 512), np.uint16)
+    textured = _texture(8)
+    mixed = blank.copy()
+    mixed[:180, :180] = textured[:180, :180]
+    _write(tmp_path / "ref.tif", mixed)
+    _write(tmp_path / "band.tif", mixed)
+    report = check_channel_alignment({"550nm": tmp_path / "ref.tif", "750nm": tmp_path / "band.tif"})
+    assert report["status"] != "passed"
+
+
+def test_source_maps_report_mismatch_ratio():
+    ref = np.array([[1, 1, 2], [2, -1, 3]], np.int32)
+    same = ref.copy()
+    stats = compare_source_maps(ref, same)
+    assert stats["compared_pixels"] == 5
+    assert stats["mismatch_pixels"] == 0
+    assert stats["mismatch_ratio"] == 0.0
+    other = ref.copy()
+    other[0, 0] = 9
+    other[1, 0] = 8
+    stats = compare_source_maps(ref, other)
+    assert stats["mismatch_pixels"] == 2
+    assert stats["mismatch_ratio"] == 0.4
+
+
+def test_insufficient_coverage_windows_are_reported_not_counted_as_pass(tmp_path):
+    base = _texture(9, size=512)
+    edge = base.copy()
+    edge[:80, :] = 0
+    _write(tmp_path / "ref.tif", base)
+    _write(tmp_path / "band.tif", edge)
+    report = check_channel_alignment({"550nm": tmp_path / "ref.tif", "650nm": tmp_path / "band.tif"})
+    stats = report["comparisons"]["650nm vs 550nm"]
+    assert stats["insufficient_coverage_windows"] > 0
+    assert report.get("insufficient_coverage_reported") is True
+
+
+def test_channel_fringe_check_is_included(tmp_path):
+    base = _texture(10, size=512)
+    shifted = np.roll(base, 3, axis=1)
+    _write(tmp_path / "ref.tif", base)
+    _write(tmp_path / "band.tif", shifted)
+    report = check_channel_alignment({"550nm": tmp_path / "ref.tif", "650nm": tmp_path / "band.tif"})
+    assert "fringe" in report
+    assert report["fringe"]["650nm vs 550nm"]["edge_shift_px"] > 1.0
+    assert report["status"] == "failed"
+
+
+def test_small_window_engineering_limits_are_enforced(tmp_path):
+    base = _texture(11, size=512)
+    shifted = np.roll(base, 1, axis=1)
+    _write(tmp_path / "ref.tif", base)
+    _write(tmp_path / "band.tif", shifted)
+    report = check_channel_alignment({"550nm": tmp_path / "ref.tif", "650nm": tmp_path / "band.tif"})
+    small = report["small_comparisons"]["650nm vs 550nm"]
+    assert small["p95"] is not None and small["p95"] > 0.5
+    assert report["status"] in {"failed", "warning"}
+    assert any("小窗口超过工程门槛" in item for item in (report.get("warning_comparisons") or []) + (report.get("failed_comparisons") or []))
+
+
+def test_mosaic_qa_windows_keep_half_window_step():
+    origins = _window_origins(512, 512, 128)
+    assert (0, 0) in origins
+    assert (64, 0) in origins
+    assert (32, 0) not in origins
+
+
+def test_large_shift_requires_feature_magnitude_agreement():
+    item = {
+        "phase_shift_px": 26.8,
+        "phase_dx": 0.0,
+        "phase_dy": 26.8,
+        "ncc_shift_px": 27.46,
+        "ncc_dx": 0.0,
+        "ncc_dy": 27.0,
+        "ncc_score": 0.49,
+        "feature_shift_px": 2.64,
+        "feature_matches": 102,
+    }
+    assert is_confirmed_shift(item) is False
+
+
+def test_low_phase_response_can_still_confirm_when_ncc_and_features_agree():
+    item = {
+        "phase_shift_px": 10.58,
+        "phase_dx": 8.0,
+        "phase_dy": 6.9,
+        "ncc_shift_px": 11.0,
+        "ncc_dx": 8.0,
+        "ncc_dy": 7.5,
+        "ncc_score": 0.57,
+        "feature_shift_px": 10.8,
+        "feature_matches": 59,
+        "phase_response": 0.168,
     }
     assert is_confirmed_shift(item) is True
 

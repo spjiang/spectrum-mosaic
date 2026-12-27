@@ -23,6 +23,16 @@ from ms_mosaic.blend import (
 from ms_mosaic.ortho import WarpedStack
 
 
+def test_orphan_pixel_uses_highest_score_valid_view():
+    pixels = np.array([[[[np.nan]]], [[[10.0]]], [[[30.0]]]], np.float32)
+    scores = np.array([[[np.nan]], [[0.2]], [[0.9]]], np.float32)
+    stack = make_stack(pixels, scores)
+    labels = np.array([[0]], np.int16)
+    # 标号指向的视角无效时，应交给得分更高的有效视角，而不是列表里的第一个有效视角
+    out = multiband_blend(stack, labels, levels=1)
+    assert out[0, 0, 0] == pytest.approx(30.0)
+
+
 def make_stack(pixels, scores, views=None):
     pixels = np.asarray(pixels, np.float32)
     scores = np.asarray(scores, np.float32)
@@ -223,6 +233,23 @@ def test_multiband_blend_multiband_channels():
     out = multiband_blend(stack3, labels, levels=4)
     assert out.shape == (3, 96, 96)
     assert np.isfinite(out).all()
+
+
+def test_multiband_blend_does_not_fill_invalid_with_tile_mean():
+    """无效区不能用整块均值填充，否则低频层会在边界附近形成淡色晕。"""
+    h = w = 96
+    image = np.full((h, w), 30.0, np.float32)
+    image[:, 48:] = 220.0
+    image[:, :12] = np.nan
+    pixels = image[None, None]
+    scores = np.where(np.isfinite(image), 1.0, np.nan).astype(np.float32)[None]
+    labels = np.zeros((h, w), np.int16)
+    stack = make_stack(pixels, scores)
+    out = multiband_blend(stack, labels, levels=5)[0]
+    leaked = out[:, 8:12]
+    assert np.isfinite(leaked).all()
+    # 左半有效值是 30。整块均值约 125，当前实现会把无效边界抬到 100 以上。
+    assert float(np.nanmean(leaked)) < 50.0
 
 
 def test_multiband_blend_marks_uncovered_as_nan():

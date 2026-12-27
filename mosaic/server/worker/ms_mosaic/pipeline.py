@@ -662,6 +662,8 @@ def run_mosaic(
             return band, raster, mosaic
         return band, raster, None
 
+    ms_fill = {"known": None, "take": None}
+
     def _write_band(band: str, raster, mosaic):
         """量化、补洞并写成 GeoTIFF。不改 files，可在别的线程里跑。"""
         import rasterio
@@ -670,12 +672,20 @@ def run_mosaic(
         # 整幅读累加器会把页打进常驻，预约按这个量，避免别的池在写出时再扩
         n_ch = int(raster.n_bands) if raster is not None and hasattr(raster, "n_bands") else 1
         write_mb = band_write_mb(ortho_grid.width, ortho_grid.height, n_ch)
+        known_mask = ms_fill["known"]
+        take_mask = ms_fill["take"]
         with reserve_memory(write_mb, growth_since_now()):
             # 每个文件一个 GDAL 数据集。Env 把错误栈留在本线程，不和别的波段串。
             with rasterio.Env():
                 # 足迹已按 edge_trim_m 收过，这里只清 RGB 全 0，不再二次腐蚀
                 write_band_product(
-                    mosaic if mosaic is not None else raster, ortho_grid, band, out_path, trim_m=0
+                    mosaic if mosaic is not None else raster,
+                    ortho_grid,
+                    band,
+                    out_path,
+                    trim_m=0,
+                    known_mask=known_mask,
+                    take_mask=take_mask,
                 )
         return out_path
 
@@ -720,31 +730,74 @@ def run_mosaic(
         ms_specs.append((band, cameras, poses, paths, shot_of))
         if warps:
             ms_warps[band] = warps
-    groups = [(c, p, s) for _, c, p, _, s in ms_specs]
+    def _band_aligned(band: str) -> bool:
+        if align is None:
+            return True
+        if band == getattr(align, "ref_band", None):
+            return True
+        return band in align.rig
+
+    share_specs = [item for item in ms_specs if _band_aligned(item[0])]
+    loose_specs = [item for item in ms_specs if not _band_aligned(item[0])]
+    groups = [(c, p, s) for _, c, p, _, s in share_specs]
     # 几何共用与是否开 GPU 无关：GPU 正射没有 geom_cache，关掉共用会让每个波段
     # 各算一遍投影/遮挡。S810 的 7 个波段因此会从约 80 分钟回到数小时。
-    share = len(ms_specs) > 1 and share_rectification(groups)
+    share = len(share_specs) > 1 and share_rectification(groups)
+    held_ms = None
     shot_labels = None
-    color_follow = bool(rgb_bands) and not _edits_for(RGB_BAND)
+    source_consistency: dict[str, dict] = {}
+    shot_of_by_band = {name: shot_of for name, *_rest, shot_of in ms_specs}
+    # 人工圈定已经写进参考拼接线，Color 仍沿用同一来源曝光。
+    color_follow = bool(rgb_bands)
+    if loose_specs:
+        log(
+            "波段配准未进入共用几何："
+            + "、".join(item[0] for item in loose_specs)
+            + "。这些波段仍沿用参考来源曝光，并记为低置信"
+        )
+        if align is not None:
+            align.low_confidence += len(loose_specs)
 
     def _ms_seam_reference(names: list[str]) -> str | None:
-        usable = [name for name in names if not _edits_for(name)]
-        if not usable:
+        if not names:
             return None
         try:
-            return pick_reference(usable)
+            return pick_reference(names)
         except ValueError:
-            return usable[len(usable) // 2]
+            return names[len(names) // 2]
 
     def _capture_shot_labels(band: str, raster, shot_of: dict):
         nonlocal shot_labels
-        if not color_follow or raster is None:
+        if raster is None:
             return
         shot_labels = raster_shot_map(raster, shot_of)
-        log(f"Color 正射沿用 {band} 的来源曝光")
+        source_consistency[band] = {
+            "role": "reference",
+            "sourced_pixels": int((shot_labels >= 0).sum()),
+        }
+        if color_follow:
+            log(f"Color 正射沿用 {band} 的来源曝光")
+        else:
+            log(f"多光谱正射沿用 {band} 的来源曝光")
+
+    def _record_source_consistency(band: str, raster, shot_of: dict) -> None:
+        if raster is None or shot_labels is None:
+            return
+        from ms_mosaic.band_alignment_qa import compare_source_maps
+
+        current = raster_shot_map(raster, shot_of)
+        stats = compare_source_maps(shot_labels, current)
+        stats["role"] = "follow"
+        source_consistency[band] = stats
+        ratio = stats.get("mismatch_ratio")
+        log(
+            f"{band} 来源曝光相对参考：比较 {stats.get('compared_pixels')} 像元，"
+            f"不一致 {stats.get('mismatch_pixels')}，"
+            f"比例 {'—' if ratio is None else f'{ratio:.4f}'}"
+        )
 
     if share:
-        names = [name for name, *_ in ms_specs]
+        names = [name for name, *_ in share_specs]
         share_n = resolve_workers(
             ortho_workers,
             per_worker_mb=(
@@ -763,12 +816,12 @@ def run_mosaic(
             ortho_grid,
             ortho_z,
             dsm.grid,
-            ms_specs,
+            share_specs,
             workers=share_n,
             log=log,
             seam_cfg=seam_cfg,
             seam_edits_by_band={name: _edits_for(name) for name in names},
-            warps_by_band=ms_warps,
+            warps_by_band={name: ms_warps[name] for name in names if name in ms_warps},
         )
         # 这些波段在同一轮块循环里算完。先记下计算耗时，再逐波段写出，
         # 避免界面把整段计算记到第一个写出的波段上。
@@ -777,15 +830,95 @@ def run_mosaic(
         if ref is not None and ref in rasters:
             shot_of = next(item[4] for item in ms_specs if item[0] == ref)
             _capture_shot_labels(ref, rasters[ref], shot_of)
-        pending = list(rasters.items())
+        if loose_specs:
+            for band, *_ in loose_specs:
+                got = _run_band(band, ortho_workers, shot_labels=shot_labels)
+                if got:
+                    rasters[band] = got[1]
+        for band, raster in rasters.items():
+            if source_consistency.get(band, {}).get("role") == "reference":
+                continue
+            _record_source_consistency(band, raster, shot_of_by_band.get(band) or {})
+        held_ms = rasters
+    else:
+        if len(ms_specs) > 1:
+            log("多光谱内参或外方位不一致，分波段正射")
+            # 单进程估计放大，并留出一个波段写出整幅的内存。几个波段一起按缓存估计开工时，
+            # 剩余会被占满，算完一个波段再写出就会把别的波段的进程收掉。
+            base_mb = (
+                tile_worker_mb(ms_cam.width * ms_cam.height * ms_px_bytes)
+                if ms_cam is not None
+                else TILE_WORKER_MB
+            )
+            inflated = base_mb * ORTHO_BAND_WORKER_FACTOR
+            write_mb = band_write_mb(ortho_grid.width, ortho_grid.height, 1)
+            with reserve_memory(write_mb, growth_since_now()):
+                n_par, per = plan_ortho_band_pools(len(ms_specs), tile_n, base_mb)
+                ref = _ms_seam_reference([name for name, *_ in ms_specs])
+                remain = [item for item in ms_specs if item[0] != ref]
+                held = {}
+                if ref is not None:
+                    got = _run_band(ref, per, inflated)
+                    if got:
+                        shot_of = next(item[4] for item in ms_specs if item[0] == ref)
+                        _capture_shot_labels(ref, got[1], shot_of)
+                        held[ref] = got[1]
+                if n_par > 1 and remain:
+                    log(
+                        f"多光谱正射并发 {n_par} 波段 × {per} 进程"
+                        f"（单进程按 {inflated} MB 估计，并留出写出 {write_mb} MB）"
+                    )
+                    with ThreadPoolExecutor(max_workers=n_par) as pool:
+                        futs = [
+                            pool.submit(_run_band, band, per, inflated, shot_labels)
+                            for band, *_ in remain
+                        ]
+                        for fut in as_completed(futs):
+                            got = fut.result()
+                            if got:
+                                held[got[0]] = got[1]
+                else:
+                    for band, *_ in remain:
+                        got = _run_band(band, per, inflated, shot_labels=shot_labels)
+                        if got:
+                            held[got[0]] = got[1]
+                for band, raster in held.items():
+                    if source_consistency.get(band, {}).get("role") != "reference":
+                        shot_of = next(item[4] for item in ms_specs if item[0] == band)
+                        _record_source_consistency(band, raster, shot_of)
+                held_ms = held
+        else:
+            for band, *_ in ms_specs:
+                got = _run_band(band, ortho_workers)
+                if got:
+                    if color_follow:
+                        shot_of = next(item[4] for item in ms_specs if item[0] == band)
+                        _capture_shot_labels(band, got[1], shot_of)
+                    _commit_band(*got)
+    color_got = None
+    for band in rgb_bands:
+        got = _run_band(band, ortho_workers, shot_labels=shot_labels)
+        if got:
+            color_shot_of = {im.index: im.shot_index for im in block.by_band(band)}
+            _record_source_consistency(band, got[1], color_shot_of)
+            color_got = got
+    if held_ms:
+        from ms_mosaic.compose import shared_fill_masks
+
+        fill_bands = dict(held_ms)
+        if color_got is not None:
+            fill_bands[color_got[0]] = color_got[1]
+        if len(fill_bands) >= 2:
+            known, take = shared_fill_masks(fill_bands, ortho_grid)
+            ms_fill["known"] = known
+            ms_fill["take"] = take
+            log("多光谱与 Color 按共同有效区补洞，各波段使用同一来源像元")
+        pending = list(held_ms.items())
         try:
             if len(pending) <= 1:
                 for band, raster in pending:
                     _commit_band(band, raster, None)
             else:
-                # 七个波段各写各的文件。像元与逐个写出相同。
-                # 同时写几个由剩余内存决定：每个写出都会把该波段的整幅累加器读进常驻。
-                # 登记文件名仍在主线程，避免字典和主波段指针竞态。
                 n_ch = max(int(raster.n_bands) for _, raster in pending)
                 per_mb = band_write_mb(ortho_grid.width, ortho_grid.height, n_ch)
                 n_write = fit_concurrent(len(pending), per_mb)
@@ -798,7 +931,6 @@ def run_mosaic(
                     )
 
                 def _write_ms(band, raster):
-                    # 在线程领下一件之前关掉累加器，避免已写完的页还占着，和下一批叠在一起
                     try:
                         return _write_band(band, raster, None)
                     finally:
@@ -816,58 +948,8 @@ def run_mosaic(
             for _, raster in pending:
                 raster.close()
             raise
-    else:
-        if len(ms_specs) > 1:
-            log("多光谱内参或外方位不一致，分波段正射")
-            # 单进程估计放大，并留出一个波段写出整幅的内存。几个波段一起按缓存估计开工时，
-            # 剩余会被占满，算完一个波段再写出就会把别的波段的进程收掉。
-            base_mb = (
-                tile_worker_mb(ms_cam.width * ms_cam.height * ms_px_bytes)
-                if ms_cam is not None
-                else TILE_WORKER_MB
-            )
-            inflated = base_mb * ORTHO_BAND_WORKER_FACTOR
-            write_mb = band_write_mb(ortho_grid.width, ortho_grid.height, 1)
-            with reserve_memory(write_mb, growth_since_now()):
-                n_par, per = plan_ortho_band_pools(len(ms_specs), tile_n, base_mb)
-                ref = _ms_seam_reference([name for name, *_ in ms_specs]) if color_follow else None
-                remain = [item for item in ms_specs if item[0] != ref]
-                if ref is not None:
-                    got = _run_band(ref, per, inflated)
-                    if got:
-                        shot_of = next(item[4] for item in ms_specs if item[0] == ref)
-                        _capture_shot_labels(ref, got[1], shot_of)
-                        _commit_band(*got)
-                if n_par > 1 and remain:
-                    log(
-                        f"多光谱正射并发 {n_par} 波段 × {per} 进程"
-                        f"（单进程按 {inflated} MB 估计，并留出写出 {write_mb} MB）"
-                    )
-                    with ThreadPoolExecutor(max_workers=n_par) as pool:
-                        futs = [
-                            pool.submit(_run_band, band, per, inflated) for band, *_ in remain
-                        ]
-                        for fut in as_completed(futs):
-                            got = fut.result()
-                            if got:
-                                _commit_band(*got)
-                else:
-                    for band, *_ in remain:
-                        got = _run_band(band, per, inflated)
-                        if got:
-                            _commit_band(*got)
-        else:
-            for band, *_ in ms_specs:
-                got = _run_band(band, ortho_workers)
-                if got:
-                    if color_follow:
-                        shot_of = next(item[4] for item in ms_specs if item[0] == band)
-                        _capture_shot_labels(band, got[1], shot_of)
-                    _commit_band(*got)
-    for band in rgb_bands:
-        got = _run_band(band, ortho_workers, shot_labels=shot_labels)
-        if got:
-            _commit_band(*got)
+    if color_got is not None:
+        _commit_band(*color_got)
     if rgb_raster is not None:
         rgb_raster.evict()
         release_heap()
@@ -884,8 +966,33 @@ def run_mosaic(
                 shutil.copyfile(quality_src, extras_dir / "band_align_quality.json")
                 files["band_align_quality"] = str(extras_dir / "band_align_quality.json")
             qa_path = extras_dir / "channel_alignment.json"
+            log("通道对齐检查：开始检查已写出的正射波段")
             channel_qa = check_channel_alignment(files["bands"], qa_path)
             files["channel_alignment"] = str(qa_path)
+            if qa_path.is_file():
+                import json
+
+                from ms_mosaic.band_alignment_qa import MAX_SOURCE_MISMATCH_RATIO
+
+                saved = json.loads(qa_path.read_text(encoding="utf-8"))
+                saved["source_consistency"] = source_consistency
+                failed = list(saved.get("failed_comparisons") or [])
+                for band, stats in source_consistency.items():
+                    if stats.get("role") == "reference":
+                        continue
+                    ratio = stats.get("mismatch_ratio")
+                    compared = int(stats.get("compared_pixels") or 0)
+                    if compared <= 0 or ratio is None or float(ratio) > MAX_SOURCE_MISMATCH_RATIO:
+                        failed.append(f"{band} 来源曝光与参考不一致")
+                if align is not None and align.low_confidence:
+                    log(f"波段配准仍有 {align.low_confidence} 张低置信影像，通道对齐不能据此判为达标")
+                    saved["low_confidence_images"] = int(align.low_confidence)
+                    failed.append("存在低置信配准")
+                if failed:
+                    saved["status"] = "failed"
+                saved["failed_comparisons"] = failed
+                qa_path.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+                channel_qa = saved
             log(
                 f"通道对齐检查：{channel_qa.get('status')}，"
                 f"未通过项 {channel_qa.get('failed_comparisons') or '无'}，详见 {qa_path.name}"
@@ -900,18 +1007,6 @@ def run_mosaic(
                     f"复核确认超过 2 px 的窗口 {stats.get('confirmed_over_2px')} 个，"
                     f"低响应 {stats.get('low_response_windows')} 个"
                 )
-            if align is not None and align.low_confidence:
-                log(f"波段配准仍有 {align.low_confidence} 张低置信影像使用全测区中位关系，通道对齐不能据此判为达标")
-                if qa_path.is_file():
-                    import json
-
-                    saved = json.loads(qa_path.read_text(encoding="utf-8"))
-                    saved["low_confidence_images"] = int(align.low_confidence)
-                    saved["status"] = "failed"
-                    failed = list(saved.get("failed_comparisons") or [])
-                    failed.append("存在低置信配准")
-                    saved["failed_comparisons"] = failed
-                    qa_path.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception as exc:
             log(f"通道对齐检查未完成（成果已写出）：{exc}")
     reporter.stage_done("S5_ortho", timings["ortho"])

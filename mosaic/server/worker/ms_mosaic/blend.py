@@ -238,6 +238,21 @@ def collapse_pyramid(lap: list[np.ndarray]) -> np.ndarray:
     return out
 
 
+def _fill_invalid_nearest(layer: np.ndarray) -> np.ndarray:
+    """用最近有效像元填无效处。整块均值会把远处亮度带进边界。"""
+    from scipy.ndimage import distance_transform_edt
+
+    data = np.asarray(layer, np.float32)
+    ok = np.isfinite(data)
+    if ok.all() or not ok.any():
+        fill = float(data[ok].mean()) if ok.any() else 0.0
+        return np.where(ok, data, fill).astype(np.float32)
+    _, (rows, cols) = distance_transform_edt(~ok, return_indices=True)
+    filled = data.copy()
+    filled[~ok] = data[rows[~ok], cols[~ok]]
+    return filled
+
+
 def multiband_blend(
     stack: WarpedStack, labels: np.ndarray, *, levels: int = BLEND_LEVELS
 ) -> np.ndarray:
@@ -259,18 +274,16 @@ def multiband_blend(
     # 有效但未被任何标号选中的格网（图割留下的边角）交给最近的有效视角兜底
     orphan = covered & (masks.sum(axis=0) < 0.5)
     if orphan.any():
-        first = np.argmax(valid, axis=0)
+        safe = np.where(valid, stack.scores, -np.inf)
+        best = np.argmax(safe, axis=0)
         for k in range(n_views):
-            masks[k][orphan & (first == k) & valid[k]] = 1.0
+            masks[k][orphan & (best == k) & valid[k]] = 1.0
 
-    # 无效处用该视角的有效均值填充，避免 nan 污染金字塔；权重为 0 不会被采纳
+    # 无效处用同一视角最近有效像元填充，避免整块均值进入低频层形成淡色晕。
     filled = np.empty_like(stack.pixels)
     for k in range(n_views):
         for b in range(n_bands):
-            layer = stack.pixels[k, b]
-            ok = np.isfinite(layer)
-            fill = float(layer[ok].mean()) if ok.any() else 0.0
-            filled[k, b] = np.where(ok, layer, fill)
+            filled[k, b] = _fill_invalid_nearest(stack.pixels[k, b])
 
     # 各视角一起下采样。sigma 在视角轴上为 0，与逐张下采样逐位相同。
     gauss_levels = _gaussian_pyramid(masks[:, None], levels)

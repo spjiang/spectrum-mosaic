@@ -2,7 +2,13 @@
 
 import numpy as np
 
-from ms_mosaic.compose import _seam_reference_index, labels_from_shot_map, raster_shot_map, transfer_seam_labels
+from ms_mosaic.compose import (
+    _seam_reference_index,
+    labels_from_shot_map,
+    mask_shared_saturation,
+    raster_shot_map,
+    transfer_seam_labels,
+)
 from ms_mosaic.ortho import WarpedStack
 from ms_mosaic.seamline import optimal_labels
 
@@ -44,15 +50,15 @@ def test_unmapped_shots_refuse_transfer():
     assert transfer_seam_labels(np.zeros((1, 1), np.int16), [10], {}, dst, {20: 1}) is None
 
 
-def test_reference_band_prefers_550nm_and_skips_edited():
+def test_reference_band_keeps_edited_550nm():
     dummy = _stack([1], np.zeros((1, 1, 1, 1), np.float32), np.ones((1, 1, 1), np.float32))
     prepared = [
         ("450nm", {}, [], dummy),
         ("550nm", {}, ["edited"], dummy),
         ("650nm", {}, [], dummy),
     ]
-    # 550nm 已被人工圈定，剩余波段里选最接近可见光中段的 450nm
-    assert _seam_reference_index(prepared) == 0
+    # 人工圈定作用在参考拼接线，不能因为圈定就改选别的波段、让全图各自图割
+    assert _seam_reference_index(prepared) == 1
     prepared[1] = ("550nm", {}, [], dummy)
     assert _seam_reference_index(prepared) == 1
 
@@ -110,6 +116,16 @@ def test_labels_from_shot_map_keeps_the_same_shot():
     assert out.tolist() == [[0, 1], [1, 0]]
 
 
+def test_transfer_does_not_keep_an_invalid_mapped_view():
+    ref_labels = np.array([[0]], np.int16)
+    scores = np.array([[[np.nan]], [[4.0]]], np.float32)
+    pixels = np.array([[[[np.nan]]], [[[12.0]]]], np.float32)
+    dst = _stack([20, 21], pixels, scores)
+    out = transfer_seam_labels(ref_labels, [10], {10: 1}, dst, {20: 1, 21: 2})
+    # 曝光 1 在本波段该像元无效，不能继续占用这个标号
+    assert out.tolist() == [[1]]
+
+
 def test_labels_from_shot_map_fills_missing_shot_with_best_view():
     shot_map = np.array([[7]], np.int32)
     scores = np.array([[[0.2]], [[4.0]]], np.float32)
@@ -125,3 +141,69 @@ def test_raster_shot_map_converts_view_labels():
 
     out = raster_shot_map(Raster(), {10: 3, 11: 8})
     assert out.tolist() == [[3, 8], [-1, 3]]
+
+
+def test_shared_source_avoids_shot_saturated_on_another_band():
+    """近红外饱和不能单独换源。参考波段未饱和时，整组改用各波段都未饱和的曝光。"""
+    ref_pixels = np.array([[[[80.0, 80.0], [80.0, 80.0]]], [[[40.0, 40.0], [40.0, 40.0]]]], np.float32)
+    ref_scores = np.array([[[5.0, 5.0], [5.0, 5.0]], [[1.0, 1.0], [1.0, 1.0]]], np.float32)
+    nir_pixels = np.array([[[[65535.0, 65535.0], [65535.0, 65535.0]]], [[[1200.0, 1200.0], [1200.0, 1200.0]]]], np.float32)
+    nir_scores = np.array([[[5.0, 5.0], [5.0, 5.0]], [[1.0, 1.0], [1.0, 1.0]]], np.float32)
+    prepared = [
+        ("550nm", {"shot_of": {10: 1, 11: 2}}, [], _stack([10, 11], ref_pixels, ref_scores)),
+        ("750nm", {"shot_of": {20: 1, 21: 2}}, [], _stack([20, 21], nir_pixels, nir_scores)),
+    ]
+    masked = mask_shared_saturation(prepared)
+    ref_labels = optimal_labels(masked[0][3])
+    nir_labels = transfer_seam_labels(
+        ref_labels,
+        list(masked[0][3].views),
+        {10: 1, 11: 2},
+        masked[1][3],
+        {20: 1, 21: 2},
+    )
+    assert ref_labels.tolist() == [[1, 1], [1, 1]]
+    assert nir_labels.tolist() == [[1, 1], [1, 1]]
+    # 所有曝光都饱和时，仍保留原来的有效视角，避免出洞。
+    both_sat = np.array([[[[65535.0]]], [[[65535.0]]]], np.float32)
+    fallback = mask_shared_saturation(
+        [
+            ("550nm", {"shot_of": {10: 1, 11: 2}}, [], _stack([10, 11], ref_pixels[:, :, :1, :1], ref_scores[:, :1, :1])),
+            ("750nm", {"shot_of": {20: 1, 21: 2}}, [], _stack([20, 21], both_sat, nir_scores[:, :1, :1])),
+        ]
+    )
+    assert np.isfinite(fallback[0][3].scores).all()
+    assert np.isfinite(fallback[1][3].scores).all()
+
+
+def test_shared_source_avoids_shot_invalid_on_another_band():
+    """近红外无效不能单独换源。参考波段有效时，整组改用各波段都有效的曝光。"""
+    ref_pixels = np.array([[[[80.0, 80.0], [80.0, 80.0]]], [[[40.0, 40.0], [40.0, 40.0]]]], np.float32)
+    ref_scores = np.array([[[5.0, 5.0], [5.0, 5.0]], [[1.0, 1.0], [1.0, 1.0]]], np.float32)
+    nir_pixels = np.array([[[[np.nan, np.nan], [np.nan, np.nan]]], [[[1200.0, 1200.0], [1200.0, 1200.0]]]], np.float32)
+    nir_scores = np.array([[[np.nan, np.nan], [np.nan, np.nan]], [[1.0, 1.0], [1.0, 1.0]]], np.float32)
+    prepared = [
+        ("550nm", {"shot_of": {10: 1, 11: 2}}, [], _stack([10, 11], ref_pixels, ref_scores)),
+        ("850nm", {"shot_of": {20: 1, 21: 2}}, [], _stack([20, 21], nir_pixels, nir_scores)),
+    ]
+    masked = mask_shared_saturation(prepared)
+    ref_labels = optimal_labels(masked[0][3])
+    nir_labels = transfer_seam_labels(
+        ref_labels,
+        list(masked[0][3].views),
+        {10: 1, 11: 2},
+        masked[1][3],
+        {20: 1, 21: 2},
+    )
+    assert ref_labels.tolist() == [[1, 1], [1, 1]]
+    assert nir_labels.tolist() == [[1, 1], [1, 1]]
+    # 所有曝光在近红外都无效时，仍保留参考波段原来的有效视角，避免出洞。
+    both_invalid = np.array([[[[np.nan]]], [[[np.nan]]]], np.float32)
+    both_invalid_scores = np.array([[[np.nan]], [[np.nan]]], np.float32)
+    fallback = mask_shared_saturation(
+        [
+            ("550nm", {"shot_of": {10: 1, 11: 2}}, [], _stack([10, 11], ref_pixels[:, :, :1, :1], ref_scores[:, :1, :1])),
+            ("850nm", {"shot_of": {20: 1, 21: 2}}, [], _stack([20, 21], both_invalid, both_invalid_scores)),
+        ]
+    )
+    assert np.isfinite(fallback[0][3].scores).all()

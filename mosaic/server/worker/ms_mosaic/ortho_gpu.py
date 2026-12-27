@@ -178,6 +178,7 @@ def orthorectify_tile(
     *,
     device: int | None = None,
     chunk_points: int | None = None,
+    ensure_ids: tuple[int, ...] = (),
 ) -> WarpedStack:
     """与 ortho.orthorectify_tile 相同的结果；返回的数组都在主机内存。"""
     from ms_mosaic import ortho
@@ -190,7 +191,7 @@ def orthorectify_tile(
     has_z = np.isfinite(z)
     z_mid = float(np.nanmedian(z)) if has_z.any() else 0.0
 
-    views = select_views(grid, window, z_mid, cameras, poses, cfg)
+    views = select_views(grid, window, z_mid, cameras, poses, cfg, ensure_ids)
     if not views or not has_z.any():
         return WarpedStack(window, [], np.zeros((0, 1, rows, cols), np.float32),
                            np.full((0, rows, cols), np.nan, np.float32))
@@ -260,16 +261,19 @@ def orthorectify_tile_on(
     cfg: OrthoConfig | None = None,
     *,
     log=None,
+    ensure_ids: tuple[int, ...] = (),
 ) -> WarpedStack:
     """优先 GPU；显存不足时立面分批减半重试，减到最小仍不足则这一块用 CPU。"""
     from ms_mosaic import ortho
 
     if device is None:
-        return ortho.orthorectify_tile(grid, window, z, cameras, poses, images, cfg)
+        return ortho.orthorectify_tile(grid, window, z, cameras, poses, images, cfg, ensure_ids=ensure_ids)
     chunk = ortho.FACADE_CHUNK_POINTS
     while True:
         try:
-            return orthorectify_tile(grid, window, z, cameras, poses, images, cfg, device=device, chunk_points=chunk)
+            return orthorectify_tile(
+                grid, window, z, cameras, poses, images, cfg, device=device, chunk_points=chunk, ensure_ids=ensure_ids
+            )
         except Exception as exc:  # noqa: BLE001
             if not is_out_of_memory(exc):
                 raise
@@ -280,7 +284,7 @@ def orthorectify_tile_on(
             chunk = max(1, chunk // 2)
     if log is not None:
         log(f"正射块 {window}：GPU {device} 显存不足，这一块改用 CPU")
-    return ortho.orthorectify_tile(grid, window, z, cameras, poses, images, cfg)
+    return ortho.orthorectify_tile(grid, window, z, cameras, poses, images, cfg, ensure_ids=ensure_ids)
 
 
 def _free_pool(device: int) -> None:

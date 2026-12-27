@@ -47,6 +47,49 @@ def _old_path(mosaic: np.ndarray, band: str) -> np.ndarray:
     return quantized[:1]
 
 
+def test_shared_fill_uses_the_same_source_pixel_for_every_band(tmp_path: Path):
+    from ms_mosaic.compose import shared_fill_masks
+
+    h, w = 32, 32
+    grid = _grid(h, w)
+    a = np.arange(h * w, dtype=np.float32).reshape(1, h, w) + 1.0
+    b = a + 1000.0
+    a[:, 10:14, 10:14] = np.nan
+    b[:, 12:16, 12:16] = np.nan
+    known, take = shared_fill_masks({"450nm": a, "550nm": b}, grid)
+    assert not known[11, 11]
+    assert not known[13, 13]
+    assert take[11, 11] and take[13, 13]
+    path_a = tmp_path / "a.tif"
+    path_b = tmp_path / "b.tif"
+    write_band_product(a, grid, "450nm", path_a, known_mask=known, take_mask=take)
+    write_band_product(b, grid, "550nm", path_b, known_mask=known, take_mask=take)
+    with rasterio.open(path_a) as ds:
+        got_a = ds.read(1)
+    with rasterio.open(path_b) as ds:
+        got_b = ds.read(1)
+    # 共同空洞里，两个波段必须从同一个邻近像元取值，不能各自找最近有效点
+    assert got_a[11, 11] > 0 and got_b[11, 11] > 0
+    src_a = int(got_a[11, 11]) - 1
+    src_b = int(got_b[11, 11]) - 1001
+    assert src_a == src_b
+
+
+def test_shared_fill_includes_color_with_multispectral_bands(tmp_path: Path):
+    from ms_mosaic.compose import shared_fill_masks
+
+    h, w = 24, 24
+    grid = _grid(h, w)
+    ms = np.full((1, h, w), 10.0, np.float32)
+    color = np.full((3, h, w), 20.0, np.float32)
+    ms[:, 4:8, 4:8] = np.nan
+    color[:, 6:10, 6:10] = np.nan
+    known, take = shared_fill_masks({"550nm": ms, "Color": color}, grid)
+    assert not known[5, 5]
+    assert not known[8, 8]
+    assert take[5, 5] and take[8, 8]
+
+
 def test_stream_write_matches_whole_array_single_strip(tmp_path: Path):
     h, w = 64, 48
     grid = _grid(h, w)

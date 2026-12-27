@@ -318,7 +318,15 @@ def _stack_for_window(ctx: dict, window: tuple[int, int, int, int]):
     from ms_mosaic.ortho_gpu import orthorectify_tile_on
 
     return orthorectify_tile_on(
-        device, ctx["grid"], window, z, ctx["cameras"], ctx["poses"], ctx["images"], ctx["ortho_cfg"]
+        device,
+        ctx["grid"],
+        window,
+        z,
+        ctx["cameras"],
+        ctx["poses"],
+        ctx["images"],
+        ctx["ortho_cfg"],
+        ensure_ids=ensure,
     )
 
 
@@ -341,7 +349,7 @@ def _ortho_fn(ctx: dict, window: tuple[int, int, int, int]):
     labels = None
     shot_labels = ctx.get("shot_labels")
     shot_of = ctx.get("shot_of") or {}
-    if shot_labels is not None and not edits and shot_of:
+    if shot_labels is not None and shot_of:
         row0, col0, rows, cols = window
         labels = labels_from_shot_map(shot_labels[row0 : row0 + rows, col0 : col0 + cols], stack, shot_of)
     if labels is None:
@@ -537,10 +545,52 @@ def raster_shot_map(raster, shot_of: dict) -> np.ndarray:
     return out
 
 
+def _stack_valid(stack) -> np.ndarray:
+    scores = np.asarray(stack.scores)
+    pixels = np.asarray(stack.pixels)
+    if scores.size == 0:
+        return np.zeros((0,) + scores.shape[-2:], bool)
+    return np.isfinite(scores) & np.isfinite(pixels).all(axis=1)
+
+
+def _best_valid_labels(stack) -> np.ndarray:
+    valid = _stack_valid(stack)
+    scores = np.asarray(stack.scores)
+    safe = np.where(valid, scores, -np.inf)
+    best = np.argmax(safe, axis=0).astype(np.int16)
+    best[~valid.any(axis=0)] = -1
+    return best
+
+
+def _keep_valid_or_best(labels: np.ndarray, stack) -> np.ndarray:
+    """映射到的视角若在本像元无效，改用本波段得分最高的有效视角。"""
+    valid = _stack_valid(stack)
+    out = np.asarray(labels, np.int16).copy()
+    if valid.shape[0] == 0:
+        out[:] = -1
+        return out
+    chosen = out >= 0
+    if chosen.any():
+        rows, cols = np.nonzero(chosen)
+        idx = out[rows, cols].astype(np.int64)
+        ok = (idx >= 0) & (idx < valid.shape[0])
+        good = np.zeros(idx.shape, bool)
+        good[ok] = valid[idx[ok], rows[ok], cols[ok]]
+        bad = np.zeros(out.shape, bool)
+        bad[rows, cols] = ~good
+        out[bad] = -1
+    missing = out < 0
+    if missing.any():
+        fill = _best_valid_labels(stack)
+        take = missing & (fill >= 0)
+        out[take] = fill[take]
+    return out
+
+
 def labels_from_shot_map(shot_map: np.ndarray, dst_stack, dst_shot_of: dict) -> np.ndarray | None:
     """按曝光号把整幅来源图搬到当前块的视角标号。
 
-    本波段没有该曝光、但有别的有效视角时，用得分最高的视角补上。
+    本波段没有该曝光、或该曝光在此像元无效时，用得分最高的有效视角补上。
     曝光号对不上时返回 None，调用方改回本波段图割。
     """
     dst_shots = _shot_vector(list(dst_stack.views), dst_shot_of)
@@ -560,16 +610,7 @@ def labels_from_shot_map(shot_map: np.ndarray, dst_stack, dst_shot_of: dict) -> 
         mapped = np.full(chosen.shape, -1, np.int16)
         mapped[hit] = uniq_index[pos[hit]]
         out[valid] = mapped
-    missing = out < 0
-    if missing.any():
-        scores = dst_stack.scores
-        finite = np.isfinite(scores)
-        any_valid = finite.any(axis=0)
-        fill = missing & any_valid
-        if fill.any():
-            safe = np.where(finite, scores, -np.inf)
-            out[fill] = np.argmax(safe, axis=0).astype(np.int16)[fill]
-    return out
+    return _keep_valid_or_best(out, dst_stack)
 
 
 def transfer_seam_labels(
@@ -582,7 +623,7 @@ def transfer_seam_labels(
     """把参考波段的拼接线按曝光号搬到本波段。
 
     返回 None 表示曝光号对不上，调用方应对本波段单独图割。
-    本波段没有该曝光、但有别的有效视角时，用得分最高的视角补上，避免出洞。
+    本波段没有该曝光、或该曝光在此像元无效时，用得分最高的有效视角补上，避免出洞。
     """
     ref_shots = _shot_vector(ref_views, ref_shot_of)
     dst_shots = _shot_vector(list(dst_stack.views), dst_shot_of)
@@ -603,25 +644,79 @@ def transfer_seam_labels(
         mapped = np.full(chosen.shape, -1, np.int16)
         mapped[hit] = uniq_index[pos[hit]]
         out[valid] = mapped
-    missing = out < 0
-    if missing.any():
-        scores = dst_stack.scores
-        finite = np.isfinite(scores)
-        any_valid = finite.any(axis=0)
-        fill = missing & any_valid
-        if fill.any():
-            safe = np.where(finite, scores, -np.inf)
-            out[fill] = np.argmax(safe, axis=0).astype(np.int16)[fill]
+    return _keep_valid_or_best(out, dst_stack)
+
+
+SATURATED_DN = 65534.0
+
+
+def _stack_saturated(stack) -> np.ndarray:
+    pixels = np.asarray(stack.pixels)
+    scores = np.asarray(stack.scores)
+    if pixels.size == 0 or scores.size == 0:
+        return np.zeros(scores.shape, bool)
+    return np.any(np.isfinite(pixels) & (pixels >= SATURATED_DN), axis=1)
+
+
+def mask_shared_saturation(prepared: list[tuple]) -> list[tuple]:
+    """任一波段饱和或无效的曝光，整组都不再选用。
+
+    参考波段未饱和时，图割仍可能选中该曝光，跟随波段就会铺上饱和值。
+    跟随波段在该像元无效时，沿用参考曝光会改从另一张曝光取跟随波段，
+    通道比较就会看到来源分裂。所有曝光都不可用时保持原来的有效分数，避免正射出现空洞。
+    """
+    from ms_mosaic.ortho import WarpedStack
+
+    shot_maps = []
+    blocked = {}
+    usable = {}
+    shape = None
+    for _band, spec, _edits, stack in prepared:
+        shot_of = (spec or {}).get("shot_of") or {}
+        shots = _shot_vector(list(stack.views), shot_of)
+        shot_maps.append(shots)
+        if shots is None or stack.pixels.shape[0] == 0:
+            continue
+        valid = _stack_valid(stack)
+        sat = _stack_saturated(stack)
+        shape = valid.shape[-2:]
+        for k, shot in enumerate(shots):
+            shot = int(shot)
+            blocked.setdefault(shot, np.zeros(shape, bool))
+            usable.setdefault(shot, np.ones(shape, bool))
+            blocked[shot] |= (~valid[k]) | sat[k]
+            usable[shot] &= valid[k] & ~sat[k]
+    if shape is None or not blocked:
+        return prepared
+
+    unsaturated_cover = np.zeros(shape, bool)
+    for shot, mask in usable.items():
+        unsaturated_cover |= mask & ~blocked[shot]
+    apply = unsaturated_cover
+    if not apply.any():
+        return prepared
+
+    out = []
+    for item, shots in zip(prepared, shot_maps):
+        band, spec, edits, stack = item
+        if shots is None or stack.pixels.shape[0] == 0:
+            out.append(item)
+            continue
+        scores = np.array(stack.scores, copy=True)
+        for k, shot in enumerate(shots):
+            hide = apply & blocked.get(int(shot), False)
+            scores[k] = np.where(hide, np.nan, scores[k])
+        out.append((band, spec, edits, WarpedStack(stack.window, list(stack.views), stack.pixels, scores)))
     return out
 
 
 def _seam_reference_index(prepared: list[tuple]) -> int | None:
-    """按当前测区实际波段动态选择拼接线参考。圈定过来源的波段不作为参考。"""
+    """按当前测区实际波段动态选择拼接线参考。人工圈定作用在这张参考拼接线。"""
     from ms_mosaic.band_graph import pick_reference
 
     usable = []
-    for i, (band, _spec, edits, stack) in enumerate(prepared):
-        if edits or stack.pixels.shape[0] == 0:
+    for i, (_band, _spec, _edits, stack) in enumerate(prepared):
+        if stack.pixels.shape[0] == 0:
             continue
         usable.append(i)
     if not usable:
@@ -640,7 +735,7 @@ def _seam_reference_index(prepared: list[tuple]) -> int | None:
 def _ms_fn(ctx: dict, window: tuple[int, int, int, int]):
     """一块上先算几何，再逐波段取样。拼接线只在参考波段上图割一次，其余波段按同一曝光沿用。
 
-    圈定过来源的波段仍单独图割。曝光号对不上时也退回本波段图割，不改那一块的接缝。
+    人工圈定先作用在参考波段，再按曝光号搬到其余波段。曝光号对不上时也退回本波段图割。
     几何只在真正用到的那一次曝光上计算并复用。
     """
     z = resample_height(ctx["dsm_z"], ctx["dsm_grid"], ctx["grid"], window)
@@ -668,6 +763,7 @@ def _ms_fn(ctx: dict, window: tuple[int, int, int, int]):
         )
         prepared.append((band, spec, edits, stack))
 
+    prepared = mask_shared_saturation(prepared)
     ref_i = _seam_reference_index(prepared)
     ref_labels = None
     ref_views: list[int] = []
@@ -686,7 +782,7 @@ def _ms_fn(ctx: dict, window: tuple[int, int, int, int]):
         labels = None
         if i == ref_i:
             labels = ref_labels
-        elif not edits and ref_labels is not None:
+        elif ref_labels is not None:
             labels = transfer_seam_labels(ref_labels, ref_views, ref_shot, stack, spec["shot_of"])
         if labels is None:
             labels = _seam_labels(ctx, window, stack, edits)
@@ -1008,6 +1104,37 @@ STRIP_ROWS = 512
 INPAINT_MARGIN_ROWS = 64
 
 
+def _known_from_source(src, band: str, coverage: np.ndarray | None, step: int) -> np.ndarray:
+    h, w = src.shape[-2:]
+    known = np.zeros((h, w), bool)
+    for r0 in range(0, h, step):
+        r1 = min(h, r0 + step)
+        q, valid = quantize(src.strip(r0, r1), band)
+        if coverage is not None:
+            valid = valid & np.asarray(coverage[r0:r1], bool)
+        if q.shape[0] >= 3:
+            valid = valid & (q[:3] > 0).any(axis=0)
+        known[r0:r1] = valid
+    return known
+
+
+def shared_fill_masks(bands: dict, grid: Grid, *, coverage: np.ndarray | None = None, strip_rows: int = STRIP_ROWS):
+    """多波段共用同一已知掩膜和补洞范围，补洞来源坐标也相同。"""
+    from scipy.ndimage import binary_fill_holes
+
+    step = max(1, int(strip_rows))
+    common = None
+    for band, mosaic in bands.items():
+        src = mosaic if hasattr(mosaic, "strip") else _ArraySource(mosaic)
+        known = _known_from_source(src, band, coverage, step)
+        common = known if common is None else (common & known)
+    if common is None:
+        raise ValueError("没有可写出的波段")
+    take = refine_coverage_mask(common, max_hole_cells=256, merge_gap_cells=8)
+    take = binary_fill_holes(take)
+    return common, take
+
+
 def write_band_product(
     mosaic,
     grid: Grid,
@@ -1017,12 +1144,15 @@ def write_band_product(
     coverage: np.ndarray | None = None,
     trim_m: float = 0.0,
     strip_rows: int = STRIP_ROWS,
+    known_mask: np.ndarray | None = None,
+    take_mask: np.ndarray | None = None,
 ) -> Path:
     """量化、覆盖掩膜与补洞后按条带写出 GeoTIFF。
 
     规则与 apply_coverage_mask 相同：先由「有效且（RGB）非全 0」得到已知掩膜，
     去游离斑、填内部孔、按需收边得到 take；take 内未知像元取最近已知像元。
     全图只常驻两张 1 B/像元的布尔掩膜，量化与补洞都在条带里做。
+    多光谱可传入共用的 known_mask 和 take_mask，保证各波段补洞来源一致。
     """
     from scipy.ndimage import binary_fill_holes
 
@@ -1038,12 +1168,15 @@ def write_band_product(
             valid = valid & (q[:3] > 0).any(axis=0)
         return q, valid
 
-    known = np.zeros((h, w), bool)
-    for r0 in range(0, h, step):
-        r1 = min(h, r0 + step)
-        known[r0:r1] = quant(r0, r1)[1]
-    take = refine_coverage_mask(known, max_hole_cells=256, merge_gap_cells=8)
-    take = binary_fill_holes(take)
+    if known_mask is None:
+        known = _known_from_source(src, band, coverage, step)
+    else:
+        known = np.asarray(known_mask, bool)
+    if take_mask is None:
+        take = refine_coverage_mask(known, max_hole_cells=256, merge_gap_cells=8)
+        take = binary_fill_holes(take)
+    else:
+        take = np.asarray(take_mask, bool)
     if trim_m and float(trim_m) > 0:
         take = erode_coverage(take, grid.gsd, float(trim_m))
 

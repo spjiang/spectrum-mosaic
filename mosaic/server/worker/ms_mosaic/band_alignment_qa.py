@@ -14,11 +14,18 @@ from pathlib import Path
 import numpy as np
 
 WINDOW = 384
+SMALL_WINDOW = 128
 MIN_RESPONSE = 0.25
+MIN_MEASURABLE_RATIO = 0.35
 MIN_VALID = 0.8
 MIN_NCC_SCORE = 0.45
 REVIEW_SHIFT = 1.0
+# Color 与多光谱窗口的相位响应可能低于 0.25，但互相关和特征点仍能给出可靠位移。
+LOW_RESPONSE_FLOOR = 0.12
+FEATURE_AGREE_PX = 2.0
 COLOR_BAND = "Color"
+# 映射曝光在本波段无效时允许改用其他有效视角。超过这个比例说明拼接线没有沿用同一来源。
+MAX_SOURCE_MISMATCH_RATIO = 0.05
 
 # 多光谱内部验收。这是工程目标，不是已经全部达到的现状。
 MS_MEDIAN_PX = 0.3
@@ -201,8 +208,18 @@ def is_confirmed_shift(item: dict) -> bool:
     feature_shift = item.get("feature_shift_px")
     feature_n = int(item.get("feature_matches") or 0)
     direction_ok = abs(ncc_dx - dx) <= 1.5 and abs(ncc_dy - dy) <= 1.5
+    feature_agrees = (
+        feature_shift is not None
+        and abs(float(feature_shift) - ncc_shift) <= FEATURE_AGREE_PX
+    )
     if ncc_shift > CONFIRMED_FAIL_PX:
-        feature_ok = feature_shift is not None and float(feature_shift) > CONFIRMED_FAIL_PX
+        # 大偏差必须同时满足特征点超过 2 px，且幅度与互相关一致。
+        # 只要求特征点大于 2 px，会把弱纹理上的假峰记成确认错位。
+        feature_ok = (
+            feature_shift is not None
+            and float(feature_shift) > CONFIRMED_FAIL_PX
+            and feature_agrees
+        )
     else:
         feature_ok = feature_shift is None or float(feature_shift) > REVIEW_SHIFT
     classic = (
@@ -222,8 +239,21 @@ def is_confirmed_shift(item: dict) -> bool:
         and ncc_shift > CONFIRMED_FAIL_PX
         and feature_shift is not None
         and float(feature_shift) > CONFIRMED_FAIL_PX
-        and abs(float(feature_shift) - ncc_shift) <= 1.5
+        and feature_agrees
         and feature_n >= 40
+    ):
+        return True
+    # 相位响应偏低时，相位位移可能不可靠；只要互相关分数足够，且特征点幅度与互相关一致，仍确认大偏差。
+    phase_response = item.get("phase_response")
+    if (
+        phase_response is not None
+        and float(phase_response) < MIN_RESPONSE
+        and ncc_score >= MIN_NCC_SCORE
+        and ncc_shift > CONFIRMED_FAIL_PX
+        and feature_shift is not None
+        and float(feature_shift) > CONFIRMED_FAIL_PX
+        and feature_agrees
+        and feature_n >= 20
     ):
         return True
     return False
@@ -244,10 +274,10 @@ def _summary(values: list[float]) -> dict:
     }
 
 
-def _window_origins(height: int, width: int, size: int) -> list[tuple[int, int]]:
+def _window_origins(height: int, width: int, size: int, step: int | None = None) -> list[tuple[int, int]]:
     if height < size or width < size:
         return []
-    step = max(size // 2, 1)
+    step = max(size // 2, 1) if step is None else max(int(step), 1)
     ys = list(range(0, height - size + 1, step))
     xs = list(range(0, width - size + 1, step))
     if ys[-1] != height - size:
@@ -257,13 +287,14 @@ def _window_origins(height: int, width: int, size: int) -> list[tuple[int, int]]
     return [(x, y) for y in ys for x in xs]
 
 
-def _compare_pair(src, dst) -> dict:
+def _compare_pair(src, dst, size: int | None = None) -> dict:
     shifts: list[float] = []
     low_response = 0
     insufficient = 0
     anomalies = []
     confirmed = []
-    size = WINDOW if min(dst.height, dst.width) >= WINDOW else min(dst.height, dst.width)
+    if size is None:
+        size = WINDOW if min(dst.height, dst.width) >= WINDOW else min(dst.height, dst.width)
     if size < 64:
         size = min(dst.height, dst.width)
     for x, y in _window_origins(dst.height, dst.width, size):
@@ -282,7 +313,7 @@ def _compare_pair(src, dst) -> dict:
             continue
         shifts.append(shift)
         if shift > REVIEW_SHIFT:
-            ncc_shift, ncc_score, ncc_dx, ncc_dy = _ncc_shift(a, b)
+            ncc_shift, ncc_score, ncc_dx, ncc_dy = _ncc_shift(a, b, radius=32)
             item = {
                 "col": x,
                 "row": y,
@@ -317,8 +348,11 @@ def _compare_pair(src, dst) -> dict:
             "review_windows": anomalies,
             "confirmed_over_1px": len(confirmed),
             "confirmed_over_2px": sum(1 for item in confirmed if item["ncc_shift_px"] > CONFIRMED_FAIL_PX),
+            "window_px": size,
         }
     )
+    attempted = int(stats["count"]) + low_response
+    stats["measurable_ratio"] = None if attempted <= 0 else float(stats["count"]) / float(attempted)
     return stats
 
 
@@ -348,6 +382,93 @@ def _band_connected(bands: list[str], comparisons: dict, ref: str | None) -> lis
     return missing
 
 
+def _read_full_gray(dataset) -> np.ndarray:
+    if dataset.count >= 3:
+        data = dataset.read([1, 2, 3]).astype(np.float32)
+        image = data[0] * 0.299 + data[1] * 0.587 + data[2] * 0.114
+        if dataset.count >= 4:
+            alpha = dataset.read(4)
+            image = np.where(alpha > 0, image, 0)
+        return image
+    image = dataset.read(1).astype(np.float32)
+    if dataset.nodata is not None:
+        image = np.where(image == dataset.nodata, 0, image)
+    return image
+
+
+def _fringe_stats(src, dst) -> dict:
+    """检查通道边缘是否整体错开。同时看中央区和四边条带。"""
+    a = _read_full_gray(src)
+    b = _read_full_gray(dst)
+    h, w = a.shape
+    patches = []
+    y0, x0 = max(0, h // 2 - 512), max(0, w // 2 - 512)
+    patches.append((a[y0 : y0 + min(1024, h), x0 : x0 + min(1024, w)], b[y0 : y0 + min(1024, h), x0 : x0 + min(1024, w)]))
+    band = min(128, h, w)
+    if band >= 64:
+        patches.extend(
+            [
+                (a[:band, :], b[:band, :]),
+                (a[-band:, :], b[-band:, :]),
+                (a[:, :band], b[:, :band]),
+                (a[:, -band:], b[:, -band:]),
+            ]
+        )
+    best_shift = 0.0
+    best_response = 0.0
+    for wa, wb in patches:
+        if min(wa.shape) < 64:
+            continue
+        dx, dy, response = _phase_shift(wa, wb)
+        shift = float(np.hypot(dx, dy))
+        if response >= best_response:
+            best_shift = shift
+            best_response = float(response)
+        elif shift > best_shift and response >= MIN_RESPONSE:
+            best_shift = shift
+            best_response = float(response)
+    return {"edge_shift_px": best_shift, "response": best_response}
+
+
+def _seam_stats(src, dst) -> dict:
+    """沿高梯度接缝附近比较通道差，专门看接缝两侧是否留下彩边。"""
+    a = _read_full_gray(src)
+    b = _read_full_gray(dst)
+    ga = _gradient(a)
+    gb = _gradient(b)
+    seam = (ga > np.percentile(ga, 90)) | (gb > np.percentile(gb, 90))
+    if not seam.any():
+        return {"seam_pixels": 0, "median_abs_diff": None}
+    diff = np.abs(a - b)
+    return {
+        "seam_pixels": int(seam.sum()),
+        "median_abs_diff": float(np.median(diff[seam])),
+    }
+
+
+def compare_source_maps(reference: np.ndarray, other: np.ndarray) -> dict:
+    """比较两幅来源曝光图。只统计两边都有来源的像元。"""
+    ref = np.asarray(reference)
+    oth = np.asarray(other)
+    if ref.shape != oth.shape:
+        return {
+            "compared_pixels": 0,
+            "mismatch_pixels": 0,
+            "mismatch_ratio": None,
+            "reason": "来源图尺寸不一致",
+        }
+    both = (ref >= 0) & (oth >= 0)
+    compared = int(both.sum())
+    mismatch = int((both & (ref != oth)).sum())
+    return {
+        "compared_pixels": compared,
+        "mismatch_pixels": mismatch,
+        "mismatch_ratio": None if compared <= 0 else float(mismatch) / float(compared),
+        "only_reference_pixels": int(((ref >= 0) & (oth < 0)).sum()),
+        "only_other_pixels": int(((ref < 0) & (oth >= 0)).sum()),
+    }
+
+
 def _limits(name: str) -> tuple[float, float, float]:
     if name.startswith(f"{COLOR_BAND} "):
         return COLOR_MEDIAN_PX, COLOR_P95_PX, COLOR_P99_PX
@@ -372,12 +493,18 @@ def check_channel_alignment(files: dict[str, str | Path], output_path: Path | No
     available = {band: Path(path) for band, path in files.items() if Path(path).is_file()}
     report: dict = {
         "window_px": WINDOW,
+        "small_window_px": SMALL_WINDOW,
         "min_response": MIN_RESPONSE,
+        "min_measurable_ratio": MIN_MEASURABLE_RATIO,
+        "max_source_mismatch_ratio": MAX_SOURCE_MISMATCH_RATIO,
         "note": "偏差单位为成果像素。低响应窗口不判为通过。多光谱无显式掩膜时，以非零像元比例作为有效覆盖的筛查依据。",
         "grid": {},
         "comparisons": {},
         "reference": pick_qa_reference(list(available)),
         "planned_comparisons": [f"{a} vs {b}" for a, b in plan_comparisons(list(available))],
+        "insufficient_coverage_reported": True,
+        "fringe": {},
+        "seam": {},
     }
     ms_bands = [band for band in available if band != COLOR_BAND]
     if not available:
@@ -413,10 +540,18 @@ def check_channel_alignment(files: dict[str, str | Path], output_path: Path | No
                 same = False
         report["grid"] = {"consistent": same, "bands": grids}
 
+        report["small_comparisons"] = {}
         for band, reference in plan_comparisons(list(available)):
             if band not in datasets or reference not in datasets:
                 continue
-            report["comparisons"][f"{band} vs {reference}"] = _compare_pair(datasets[band], datasets[reference])
+            name = f"{band} vs {reference}"
+            report["comparisons"][name] = _compare_pair(datasets[band], datasets[reference])
+            if min(datasets[band].height, datasets[band].width) >= SMALL_WINDOW:
+                report["small_comparisons"][name] = _compare_pair(
+                    datasets[band], datasets[reference], SMALL_WINDOW
+                )
+            report["fringe"][name] = _fringe_stats(datasets[band], datasets[reference])
+            report["seam"][name] = _seam_stats(datasets[band], datasets[reference])
     finally:
         for ds in datasets.values():
             ds.close()
@@ -450,6 +585,29 @@ def check_channel_alignment(files: dict[str, str | Path], output_path: Path | No
                 failed.append(name)
             else:
                 warnings.append(name)
+        ratio = stats.get("measurable_ratio")
+        if ratio is not None and ratio < MIN_MEASURABLE_RATIO:
+            failed.append(f"{name} 可测窗口比例 {ratio:.2f} 低于 {MIN_MEASURABLE_RATIO:.2f}")
+
+    for name, stats in (report.get("small_comparisons") or {}).items():
+        if int(stats.get("confirmed_over_2px") or 0) > 0:
+            failed.append(f"{name} 小窗口确认超过 2 px")
+            continue
+        median_lim, p95_lim, p99_lim = _limits(name)
+        over_small = False
+        if stats.get("median") is not None and stats["median"] > median_lim:
+            over_small = True
+        if stats.get("p95") is not None and stats["p95"] > p95_lim:
+            over_small = True
+        if stats.get("p99") is not None and stats["p99"] > p99_lim:
+            over_small = True
+        if over_small:
+            warnings.append(f"{name} 小窗口超过工程门槛")
+    for name, stats in (report.get("fringe") or {}).items():
+        shift = stats.get("edge_shift_px")
+        response = stats.get("response")
+        if shift is not None and response is not None and float(shift) > CONFIRMED_FAIL_PX and float(response) >= MIN_RESPONSE:
+            failed.append(f"{name} 边缘彩边超过 2 px")
 
     disconnected = _band_connected(list(available), compared, report["reference"])
     if disconnected:

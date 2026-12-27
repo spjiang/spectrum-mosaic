@@ -87,8 +87,9 @@ def sample_residual(points: np.ndarray, grid: dict, size: tuple[int, int]) -> np
     w, h = size
     cols = grid["dx"].shape[1]
     rows = grid["dx"].shape[0]
-    gx = pts[:, 0] / max(w - 1, 1) * (cols - 1)
-    gy = pts[:, 1] / max(h - 1, 1) * (rows - 1)
+    # 与 apply_residual 里 cv2.resize 的半像元约定一致，避免留出验收和实际纠正不是同一张场。
+    gx = (pts[:, 0] + 0.5) * cols / max(w, 1) - 0.5
+    gy = (pts[:, 1] + 0.5) * rows / max(h, 1) - 0.5
     mapped = np.column_stack([gx, gy])
     dx = _sample_grid(grid["dx"], mapped, cols, rows)
     dy = _sample_grid(grid["dy"], mapped, cols, rows)
@@ -144,6 +145,7 @@ def refine_residual_grid(
     dx, dy = _cap_shift(dx, dy, MAX_CORR_SHIFT_PX)
     refined = {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": MAX_CORR_SHIFT_PX}
     before = _sample_remaining(ref, src, size)
+    # src 已经施加过已有残差。这里只验收新增的 extra；refined 是合成场，不能再叠到已纠正影像上。
     after_img = apply_residual(src, refined if grid is None else {"dx": extra_dx, "dy": extra_dy, "max_shift": MAX_CORR_SHIFT_PX})
     after = _sample_remaining(ref, after_img, size)
     if before and after:
@@ -161,6 +163,13 @@ def refine_residual_grid(
 # 多光谱簇相对参考波段的剩余位移通常小于 Color 残差，但仍可能超过工程验收。
 CLUSTER_MIN_SHIFT_PX = 0.35
 CLUSTER_MAX_SHIFT_PX = 3.0
+# 3 px 以上的局部错位，只有相位、互相关方向一致且邻近格子支持时才保留。
+LOCAL_MAX_SHIFT_PX = 32.0
+LOCAL_NCC_RADIUS = 32
+LOCAL_WINDOW_PX = 128
+# 源片局部检查和纠正用更密的步长。成果 128 窗口仍按半窗步长验收，
+# 但源片窗口和成果窗口落点不同，半窗步长会漏掉成果里已经确认的局部错位。
+LOCAL_WINDOW_STEP = 32
 CLUSTER_AGREE_PX = 0.55
 CLUSTER_MIN_CELLS = 6
 CLUSTER_MIN_RESPONSE = 0.20
@@ -172,16 +181,39 @@ PHASE_WINDOW_PX = 384
 PHASE_MIN_RESPONSE = 0.25
 
 
+def _iter_residual_steps(residual):
+    """展开一层或多层残差步骤。Color 局部残差和簇残差都可能再包一层列表。"""
+    if residual is None:
+        return
+    if isinstance(residual, (list, tuple)):
+        for item in residual:
+            yield from _iter_residual_steps(item)
+        return
+    yield residual
+
+
 def apply_residual_chain(arr: np.ndarray, residual) -> np.ndarray:
     """按估计顺序施加一次或多次残差。合成位移场一次重采样不能代替顺序纠正。"""
     if residual is None:
         return arr
-    if isinstance(residual, (list, tuple)):
-        out = arr
-        for grid in residual:
-            out = apply_residual(out, grid)
-        return out
-    return apply_residual(arr, residual)
+    out = arr
+    applied = False
+    for grid in _iter_residual_steps(residual):
+        out = apply_residual(out, grid)
+        applied = True
+    return out if applied else arr
+
+
+def compose_residual_chain(steps) -> dict | None:
+    """把多步残差合成一张位移场，只用于和分步重采样做对比。"""
+    if not steps:
+        return None
+    if isinstance(steps, dict):
+        return steps
+    merged = None
+    for grid in _iter_residual_steps(steps):
+        merged = compose_residual(merged, grid)
+    return merged
 
 
 def compose_residual(base: dict | None, extra: dict | None) -> dict | None:
@@ -271,11 +303,11 @@ def _grow_cluster(
         if reference is not None and ref is not None and band != ref:
             vs_ref = _phase_pair_p95(reference, warped_bands[band], size)
         if not group:
-            if vs_ref is not None and vs_ref <= 0.50:
+            if vs_ref is not None and vs_ref <= 0.50 and not _needs_local_correction(reference, warped_bands[band], size):
                 continue
             group = [band]
             continue
-        if vs_ref is not None and vs_ref <= 0.50:
+        if vs_ref is not None and vs_ref <= 0.50 and not _needs_local_correction(reference, warped_bands[band], size):
             break
         pair = _phase_pair_p95(warped_bands[group[-1]], warped_bands[band], size)
         if pair is None or pair > CLUSTER_GROW_P95_PX:
@@ -315,7 +347,7 @@ def _cluster_measure(reference: np.ndarray, warped: np.ndarray):
     (dx, dy), response = cv2.phaseCorrelate(ga - float(ga.mean()), gb - float(gb.mean()), window)
     if float(response) < CLUSTER_MIN_RESPONSE:
         return None
-    radius = 16
+    radius = LOCAL_NCC_RADIUS
     margin = radius + 8
     if ga.shape[0] <= 2 * margin or ga.shape[1] <= 2 * margin:
         return None
@@ -331,7 +363,9 @@ def _cluster_measure(reference: np.ndarray, warped: np.ndarray):
     if abs(float(dx) - ndx) > 1.5 or abs(float(dy) - ndy) > 1.5:
         return None
     shift = 0.5 * (float(np.hypot(dx, dy)) + float(np.hypot(ndx, ndy)))
-    if shift > CLUSTER_MAX_SHIFT_PX:
+    if shift > LOCAL_MAX_SHIFT_PX:
+        return None
+    if shift > CLUSTER_MAX_SHIFT_PX and float(score) < 0.45:
         return None
     return 0.5 * (float(dx) + ndx), 0.5 * (float(dy) + ndy)
 
@@ -379,10 +413,13 @@ def _cluster_grid(reference: np.ndarray, members: list[np.ndarray], size: tuple[
             used += 1
     if used < CLUSTER_MIN_CELLS:
         return None
+    dx, dy, used = _drop_isolated_over(dx, dy, used, CLUSTER_MAX_SHIFT_PX)
+    if used < CLUSTER_MIN_CELLS:
+        return None
     dx = np.nan_to_num(dx, nan=0.0)
     dy = np.nan_to_num(dy, nan=0.0)
-    dx, dy = _cap_shift(dx, dy, CLUSTER_MAX_SHIFT_PX)
-    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": CLUSTER_MAX_SHIFT_PX}
+    dx, dy = _cap_shift(dx, dy, LOCAL_MAX_SHIFT_PX)
+    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": LOCAL_MAX_SHIFT_PX}
 
 
 def _group_remaining_p95(reference, warped_bands, group, size) -> float:
@@ -458,10 +495,13 @@ def _single_band_grid(reference: np.ndarray, image: np.ndarray, size: tuple[int,
             used += 1
     if used < CLUSTER_MIN_CELLS:
         return None
+    dx, dy, used = _drop_isolated_over(dx, dy, used, CLUSTER_MAX_SHIFT_PX)
+    if used < CLUSTER_MIN_CELLS:
+        return None
     dx = np.nan_to_num(dx, nan=0.0)
     dy = np.nan_to_num(dy, nan=0.0)
-    dx, dy = _cap_shift(dx, dy, CLUSTER_MAX_SHIFT_PX)
-    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": CLUSTER_MAX_SHIFT_PX}
+    dx, dy = _cap_shift(dx, dy, LOCAL_MAX_SHIFT_PX)
+    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": LOCAL_MAX_SHIFT_PX}
 
 
 def _isolated_accept(reference, warped_bands, ref, band, grid, size) -> bool:
@@ -470,7 +510,12 @@ def _isolated_accept(reference, warped_bands, ref, band, grid, size) -> bool:
     corrected = apply_residual(warped_bands[band], grid)
     before = _phase_pair_p95(reference, warped_bands[band], size)
     after = _phase_pair_p95(reference, corrected, size)
-    if before is None or after is None or after > before - 0.05:
+    before_small = _small_window_report(reference, warped_bands[band], size)
+    after_small = _small_window_report(reference, corrected, size)
+    improved = after_small["confirmed_over_2px"] < before_small["confirmed_over_2px"]
+    if before is None or after is None or (after > before - 0.05 and not improved):
+        return False
+    if after_small["confirmed_over_2px"] > before_small["confirmed_over_2px"]:
         return False
     names = [name for name in warped_bands if name != ref and wavelength_nm(name) is not None]
     names.append(ref)
@@ -589,7 +634,7 @@ def _neighbor_bridge_pass(images: dict, ref: str, size: tuple[int, int], store) 
         vs_ref = _phase_pair_p95(images[ref], images[band], size)
         anchor = _nearest_aligned_anchor(band, images, ref, size)
         pair = None if anchor is None else _phase_pair_p95(images[anchor], images[band], size)
-        if vs_ref is not None and vs_ref <= 0.50:
+        if vs_ref is not None and vs_ref <= 0.50 and not _needs_local_correction(images[ref], images[band], size):
             continue
         if vs_ref is None and (pair is None or pair <= 0.50):
             continue
@@ -623,7 +668,7 @@ def _refine_near_reference(images: dict, ref: str, size: tuple[int, int], store)
     names_sorted = _wavelength_names(images, ref)
     for band in names:
         before = _phase_pair_p95(images[ref], images[band], size)
-        if before is None or before <= 0.40:
+        if before is None or (before <= 0.40 and not _needs_local_correction(images[ref], images[band], size)):
             continue
         idx = names_sorted.index(band)
         grid = _single_band_grid(images[ref], images[band], size)
@@ -694,7 +739,7 @@ def estimate_remaining_correction(
     names = sorted(names, key=lambda band: abs((wavelength_nm(band) or 0) - (wavelength_nm(ref) or 0)))
     for band in names:
         before = _phase_pair_p95(ref_img, images[band], size)
-        if before is None or before <= 0.50:
+        if before is None or (before <= 0.50 and not _needs_local_correction(ref_img, images[band], size)):
             continue
         grid = _single_band_grid(ref_img, images[band], size)
         if grid is None or not _isolated_accept(ref_img, images, ref, band, grid, size):
@@ -716,6 +761,8 @@ def estimate_remaining_correction(
             images[band] = image
         corrections.clear()
         corrections.update(snapshot_corr)
+    _local_small_window_pass(images, ref, size, _store)
+    _local_adjacent_small_window_pass(images, ref, size, _store)
     return corrections
 
 
@@ -732,7 +779,7 @@ def _follow_cluster_to_reference(images: dict, ref: str, size: tuple[int, int], 
     ordered = sorted((band for band in names if band != ref), key=lambda band: abs((wavelength_nm(band) or 0) - (wavelength_nm(ref) or 0)))
     for band in ordered:
         before = _phase_pair_p95(images[ref], images[band], size)
-        if before is None or before <= 0.40:
+        if before is None or (before <= 0.40 and not _needs_local_correction(images[ref], images[band], size)):
             continue
         grid = _single_band_grid(images[ref], images[band], size)
         if grid is None:
@@ -840,7 +887,7 @@ def _tighten_over_reference(images: dict, ref: str, size: tuple[int, int], store
     names = sorted(names, key=lambda band: abs((wavelength_nm(band) or 0) - (wavelength_nm(ref) or 0)))
     for band in names:
         before = _phase_pair_p95(images[ref], images[band], size)
-        if before is None or before <= 0.50:
+        if before is None or (before <= 0.50 and not _needs_local_correction(images[ref], images[band], size)):
             continue
         anchor = _nearest_aligned_anchor(band, images, ref, size) or ref
         group = _aligned_cluster_away(band, images, ref, size)
@@ -903,7 +950,7 @@ def _official_band_grid(reference: np.ndarray, image: np.ndarray, size: tuple[in
         if response < MIN_RESPONSE:
             continue
         mag = float(np.hypot(sx, sy))
-        if mag < 0.20 or mag > CLUSTER_MAX_SHIFT_PX:
+        if mag < 0.20 or mag > LOCAL_MAX_SHIFT_PX:
             continue
         col = min(cols - 1, max(0, int((x + win / 2.0) / max(width, 1) * cols)))
         row = min(rows - 1, max(0, int((y + win / 2.0) / max(height, 1) * rows)))
@@ -921,10 +968,10 @@ def _official_band_grid(reference: np.ndarray, image: np.ndarray, size: tuple[in
         return None
     dx = _fill_nearby(dx)
     dy = _fill_nearby(dy)
-    dx, dy = _cap_shift(dx, dy, CLUSTER_MAX_SHIFT_PX)
+    dx, dy = _cap_shift(dx, dy, LOCAL_MAX_SHIFT_PX)
     dx, dy = _limit_gradient(dx, dy)
-    dx, dy = _cap_shift(dx, dy, CLUSTER_MAX_SHIFT_PX)
-    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": CLUSTER_MAX_SHIFT_PX}
+    dx, dy = _cap_shift(dx, dy, LOCAL_MAX_SHIFT_PX)
+    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": LOCAL_MAX_SHIFT_PX}
 
 
 def _official_move_ok(images, corrected, group, ref, anchor, size, keep_passers=True) -> bool:
@@ -981,7 +1028,7 @@ def _official_over_reference(images: dict, ref: str, size: tuple[int, int], stor
     names = sorted(names, key=lambda band: abs((wavelength_nm(band) or 0) - (wavelength_nm(ref) or 0)))
     for band in names:
         before = _phase_pair_p95(images[ref], images[band], size)
-        if before is None or before <= 0.50:
+        if before is None or (before <= 0.50 and not _needs_local_correction(images[ref], images[band], size)):
             continue
         _official_try_move(images, ref, ref, band, size, store)
 
@@ -1003,6 +1050,10 @@ def _official_final_ok(before: dict, after: dict, ref: str, size: tuple[int, int
         if now > 0.50 and now > prev:
             return False
         if prev <= 0.50 and now > 0.50:
+            return False
+        before_small = _small_window_report(before[left], before[right], size)
+        after_small = _small_window_report(after[left], after[right], size)
+        if after_small["confirmed_over_2px"] > before_small["confirmed_over_2px"]:
             return False
     return True
 
@@ -1342,6 +1393,557 @@ def _drop_isolated_large(dx: np.ndarray, dy: np.ndarray, used: int) -> tuple[np.
                 keep_dy[row, col] = np.nan
                 used -= 1
     return keep_dx, keep_dy, used
+
+
+def _drop_isolated_over(dx: np.ndarray, dy: np.ndarray, used: int, limit: float) -> tuple[np.ndarray, np.ndarray, int]:
+    """超过常规上限的格子必须有邻近支持，避免单窗假峰。"""
+    keep_dx = dx.copy()
+    keep_dy = dy.copy()
+    rows, cols = dx.shape
+    for row in range(rows):
+        for col in range(cols):
+            if not np.isfinite(dx[row, col]):
+                continue
+            shift = float(np.hypot(dx[row, col], dy[row, col]))
+            if shift <= limit:
+                continue
+            supported = False
+            for rr in range(max(row - 1, 0), min(row + 2, rows)):
+                for cc in range(max(col - 1, 0), min(col + 2, cols)):
+                    if rr == row and cc == col:
+                        continue
+                    if not np.isfinite(dx[rr, cc]):
+                        continue
+                    if float(np.hypot(dx[rr, cc] - dx[row, col], dy[rr, cc] - dy[row, col])) <= 3.0:
+                        supported = True
+                        break
+                if supported:
+                    break
+            if not supported:
+                keep_dx[row, col] = np.nan
+                keep_dy[row, col] = np.nan
+                used -= 1
+    return keep_dx, keep_dy, used
+
+
+def _gray_image(image: np.ndarray) -> np.ndarray:
+    arr = np.asarray(image, np.float32)
+    if arr.ndim == 3:
+        if arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
+            arr = arr[0] * 0.299 + arr[1] * 0.587 + arr[2] * 0.114
+        else:
+            arr = arr[..., 0] * 0.299 + arr[..., 1] * 0.587 + arr[..., 2] * 0.114
+    return arr
+
+
+def _small_window_report(reference: np.ndarray, warped: np.ndarray, size: tuple[int, int]) -> dict:
+    """用与成果 QA 相同的 128 窗口检查局部确认错位。"""
+    from ms_mosaic.band_alignment_qa import (
+        LOW_RESPONSE_FLOOR,
+        MIN_NCC_SCORE,
+        MIN_RESPONSE,
+        MIN_VALID,
+        REVIEW_SHIFT,
+        _feature_shift,
+        _ncc_shift,
+        _phase_shift,
+        _structure_ok,
+        _valid_fraction,
+        _window_origins,
+        is_confirmed_shift,
+    )
+
+    left = np.nan_to_num(_gray_image(reference), nan=0.0)
+    right = np.nan_to_num(_gray_image(warped), nan=0.0)
+    height, width = left.shape
+    win = LOCAL_WINDOW_PX if min(height, width) >= LOCAL_WINDOW_PX else min(height, width)
+    confirmed = 0
+    max_confirmed = 0.0
+    values = []
+    centers = []
+    if win < 64 or right.shape != left.shape:
+        return {"confirmed_over_2px": 0, "max_confirmed_px": 0.0, "count": 0, "p95": None}
+    for x, y in _window_origins(height, width, win, LOCAL_WINDOW_STEP):
+        wa = left[y : y + win, x : x + win]
+        wb = right[y : y + win, x : x + win]
+        if _valid_fraction(wa) < MIN_VALID or _valid_fraction(wb) < MIN_VALID:
+            continue
+        if not _structure_ok(wa) or not _structure_ok(wb):
+            continue
+        dx, dy, response = _phase_shift(wa, wb)
+        low_response = response < MIN_RESPONSE
+        if low_response and response < LOW_RESPONSE_FLOOR:
+            continue
+        shift = float(np.hypot(dx, dy))
+        ncc_shift = ncc_score = ncc_dx = ncc_dy = 0.0
+        feature_shift, feature_n = None, 0
+        if low_response or shift > REVIEW_SHIFT:
+            ncc_shift, ncc_score, ncc_dx, ncc_dy = _ncc_shift(wa, wb, radius=LOCAL_NCC_RADIUS)
+            feature_shift, feature_n = _feature_shift(wa, wb)
+        if low_response and ncc_score < MIN_NCC_SCORE:
+            continue
+        if not low_response:
+            values.append(shift)
+            if shift <= REVIEW_SHIFT:
+                continue
+        item = {
+            "phase_shift_px": shift,
+            "phase_dx": dx,
+            "phase_dy": dy,
+            "ncc_shift_px": ncc_shift,
+            "ncc_dx": ncc_dx,
+            "ncc_dy": ncc_dy,
+            "ncc_score": ncc_score,
+            "feature_shift_px": feature_shift,
+            "feature_matches": feature_n,
+            "phase_response": response,
+        }
+        if is_confirmed_shift(item) and ncc_shift > 2.0:
+            confirmed += 1
+            max_confirmed = max(max_confirmed, float(ncc_shift), shift)
+            centers.append((x, y, float(ncc_shift)))
+    p95 = float(np.percentile(values, 95)) if len(values) >= 3 else None
+    return {
+        "confirmed_over_2px": confirmed,
+        "max_confirmed_px": max_confirmed,
+        "count": len(values),
+        "p95": p95,
+        "confirmed_centers": centers,
+    }
+
+
+def _pair_window_report(reference: np.ndarray, image: np.ndarray, size: tuple[int, int]) -> dict:
+    """同一对影像按两个方向取更严的确认结果，避免单向相位漏检。"""
+    forward = _small_window_report(reference, image, size)
+    backward = _small_window_report(image, reference, size)
+    confirmed = max(int(forward.get("confirmed_over_2px") or 0), int(backward.get("confirmed_over_2px") or 0))
+    max_confirmed = max(float(forward.get("max_confirmed_px") or 0.0), float(backward.get("max_confirmed_px") or 0.0))
+    centers = list(forward.get("confirmed_centers") or []) + list(backward.get("confirmed_centers") or [])
+    return {
+        "confirmed_over_2px": confirmed,
+        "max_confirmed_px": max_confirmed,
+        "count": min(int(forward.get("count") or 0), int(backward.get("count") or 0)),
+        "p95": forward.get("p95"),
+        "confirmed_centers": centers,
+    }
+
+
+def _needs_local_correction(
+    reference: np.ndarray,
+    image: np.ndarray,
+    size: tuple[int, int],
+    *,
+    either_direction: bool = False,
+) -> bool:
+    report = _pair_window_report(reference, image, size) if either_direction else _small_window_report(reference, image, size)
+    return int(report.get("confirmed_over_2px") or 0) > 0
+
+
+def _window_shift_sample(
+    reference: np.ndarray,
+    image: np.ndarray,
+    *,
+    either_direction: bool = False,
+    confirmed_only: bool = False,
+):
+    """测量一个窗口的局部位移。必要时改用反方向，并把位移符号翻回当前影像。"""
+    from ms_mosaic.band_alignment_qa import (
+        LOW_RESPONSE_FLOOR,
+        MIN_NCC_SCORE,
+        MIN_RESPONSE,
+        REVIEW_SHIFT,
+        _feature_shift,
+        _ncc_shift,
+        _phase_shift,
+        is_confirmed_shift,
+    )
+
+    def _measure(left: np.ndarray, right: np.ndarray):
+        sx, sy, response = _phase_shift(left, right)
+        low_response = response < MIN_RESPONSE
+        if low_response and response < LOW_RESPONSE_FLOOR:
+            return None
+        ncc_shift, ncc_score, ncc_dx, ncc_dy = _ncc_shift(left, right, radius=LOCAL_NCC_RADIUS)
+        if ncc_score < 0.30:
+            return None
+        if low_response and ncc_score < MIN_NCC_SCORE:
+            return None
+        if not low_response and (abs(ncc_dx - sx) > 1.5 or abs(ncc_dy - sy) > 1.5):
+            return None
+        mag = float(ncc_shift) if low_response else 0.5 * (float(np.hypot(sx, sy)) + float(ncc_shift))
+        min_shift = 2.0 if confirmed_only or low_response else CLUSTER_MIN_SHIFT_PX
+        if mag < min_shift or mag > LOCAL_MAX_SHIFT_PX:
+            return None
+        if mag > REVIEW_SHIFT or confirmed_only or low_response:
+            feature_shift, feature_n = _feature_shift(left, right)
+            item = {
+                "phase_shift_px": float(np.hypot(sx, sy)),
+                "phase_dx": sx,
+                "phase_dy": sy,
+                "ncc_shift_px": ncc_shift,
+                "ncc_dx": ncc_dx,
+                "ncc_dy": ncc_dy,
+                "ncc_score": ncc_score,
+                "feature_shift_px": feature_shift,
+                "feature_matches": feature_n,
+                "phase_response": response,
+            }
+            if not is_confirmed_shift(item):
+                return None
+        elif ncc_score < CLUSTER_MIN_NCC:
+            return None
+        if low_response:
+            return float(ncc_dx), float(ncc_dy)
+        return 0.5 * (sx + ncc_dx), 0.5 * (sy + ncc_dy)
+
+    sample = _measure(reference, image)
+    if sample is not None or not either_direction:
+        return sample
+    reverse = _measure(image, reference)
+    if reverse is None:
+        return None
+    return -float(reverse[0]), -float(reverse[1])
+
+
+def _small_window_grid(
+    reference: np.ndarray,
+    image: np.ndarray,
+    size: tuple[int, int],
+    *,
+    tight: bool = False,
+    either_direction: bool = False,
+    confirmed_only: bool = False,
+) -> dict | None:
+    """按 128 窗口估计局部残差，允许纠正 3 px 以上且邻近一致的位移。"""
+    from ms_mosaic.band_alignment_qa import (
+        MIN_VALID,
+        _structure_ok,
+        _valid_fraction,
+        _window_origins,
+    )
+
+    width, height = size
+    # 局部残差用更细的格子，让 128 窗口能覆盖多个格子，避免单格被当成孤立假峰丢掉。
+    rows = max(MIN_GRID_ROWS, int(round(height / 32.0)))
+    cols = max(MIN_GRID_COLS, int(round(width / 32.0)))
+    dx = np.full((rows, cols), np.nan, np.float32)
+    dy = np.full((rows, cols), np.nan, np.float32)
+    left = np.nan_to_num(_gray_image(reference), nan=0.0)
+    right = np.nan_to_num(_gray_image(image), nan=0.0)
+    win = LOCAL_WINDOW_PX if min(height, width) >= LOCAL_WINDOW_PX else min(height, width)
+    if win < 64:
+        return None
+    samples = [[[] for _ in range(cols)] for _ in range(rows)]
+    used = 0
+    for x, y in _window_origins(height, width, win, LOCAL_WINDOW_STEP):
+        wa = left[y : y + win, x : x + win]
+        wb = right[y : y + win, x : x + win]
+        if _valid_fraction(wa) < MIN_VALID or _valid_fraction(wb) < MIN_VALID:
+            continue
+        if not _structure_ok(wa) or not _structure_ok(wb):
+            continue
+        sample = _window_shift_sample(
+            wa, wb, either_direction=either_direction, confirmed_only=confirmed_only
+        )
+        if sample is None:
+            continue
+        if tight:
+            col = min(cols - 1, max(0, int((x + win / 2.0) / max(width, 1) * cols)))
+            row = min(rows - 1, max(0, int((y + win / 2.0) / max(height, 1) * rows)))
+            samples[row][col].append(sample)
+            continue
+        for row in range(rows):
+            cy = (row + 0.5) * height / rows
+            if cy < y or cy >= y + win:
+                continue
+            for col in range(cols):
+                cx = (col + 0.5) * width / cols
+                if cx < x or cx >= x + win:
+                    continue
+                samples[row][col].append(sample)
+    for row in range(rows):
+        for col in range(cols):
+            items = samples[row][col]
+            if not items:
+                continue
+            arr = np.asarray(items, float)
+            med = np.median(arr, axis=0)
+            if len(items) >= 2 and float(np.median(np.linalg.norm(arr - med, axis=1))) > 2.0:
+                continue
+            dx[row, col] = -float(med[0])
+            dy[row, col] = -float(med[1])
+            used += 1
+    min_used = 1 if confirmed_only else 2
+    if used < min_used:
+        return None
+    if not confirmed_only:
+        dx, dy, used = _drop_isolated_over(dx, dy, used, CLUSTER_MAX_SHIFT_PX)
+        if used < min_used:
+            return None
+    # 局部错位不能向未测格子外推，否则会把旁边已经对齐的窗口拉开。
+    dx = np.nan_to_num(dx, nan=0.0)
+    dy = np.nan_to_num(dy, nan=0.0)
+    dx, dy = _cap_shift(dx, dy, LOCAL_MAX_SHIFT_PX)
+    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": LOCAL_MAX_SHIFT_PX}
+
+
+def _median_ncc_at(reference: np.ndarray, image: np.ndarray, centers) -> float | None:
+    """回测原先确认窗口的互相关位移。窗口变得不可测时记为大偏差，避免假改善。"""
+    from ms_mosaic.band_alignment_qa import _ncc_shift
+
+    if not centers:
+        return None
+    left = np.nan_to_num(_gray_image(reference), nan=0.0)
+    right = np.nan_to_num(_gray_image(image), nan=0.0)
+    values = []
+    for x, y, _shift in centers:
+        wa = left[y : y + LOCAL_WINDOW_PX, x : x + LOCAL_WINDOW_PX]
+        wb = right[y : y + LOCAL_WINDOW_PX, x : x + LOCAL_WINDOW_PX]
+        if wa.shape != (LOCAL_WINDOW_PX, LOCAL_WINDOW_PX) or wb.shape != wa.shape:
+            values.append(32.0)
+            continue
+        ncc_shift, ncc_score, _dx, _dy = _ncc_shift(wa, wb, radius=LOCAL_NCC_RADIUS)
+        values.append(float(ncc_shift) if ncc_score >= 0.30 else 32.0)
+    return float(np.median(values))
+
+
+def _report_improved(before: dict, after: dict, *, before_track: float | None = None, after_track: float | None = None) -> bool:
+    if before_track is not None and after_track is not None and after_track > before_track - 0.5:
+        return False
+    before_n = int(before.get("confirmed_over_2px") or 0)
+    after_n = int(after.get("confirmed_over_2px") or 0)
+    if after_n < before_n:
+        return True
+    return after_n == before_n and float(after.get("max_confirmed_px") or 0.0) < float(before.get("max_confirmed_px") or 0.0) - 0.3
+
+
+def _cleanup_confirmed_leftover(reference: np.ndarray, image: np.ndarray, size: tuple[int, int], before: dict):
+    """大位移铺开后，用确认窗口收尾，避免半窗边缘留下新的确认错位。"""
+    steps = []
+    current = np.asarray(image, np.float32)
+    for _ in range(5):
+        tight = _small_window_grid(reference, current, size, tight=True, either_direction=True, confirmed_only=True)
+        if tight is None:
+            break
+        current = apply_residual(current, tight)
+        steps.append(tight)
+        after = _pair_window_report(reference, current, size)
+        if _report_improved(before, after):
+            return steps, current
+    return None
+
+
+def _local_small_window_pass(images: dict, ref: str, size: tuple[int, int], store) -> None:
+    """384 窗口已经合格时，继续纠正 128 窗口确认的局部错位。"""
+    from ms_mosaic.band_registry import wavelength_nm
+
+    names = [band for band in images if band != ref and wavelength_nm(band) is not None]
+    names = sorted(names, key=lambda band: abs((wavelength_nm(band) or 0) - (wavelength_nm(ref) or 0)))
+    names_sorted = _wavelength_names(images, ref)
+    for band in names:
+        for _ in range(8):
+            if not _needs_local_correction(images[ref], images[band], size, either_direction=True):
+                break
+            grid = _small_window_grid(images[ref], images[band], size, either_direction=True)
+            tight = _small_window_grid(images[ref], images[band], size, tight=True, either_direction=True)
+            leftover = _small_window_grid(
+                images[ref], images[band], size, tight=True, either_direction=True, confirmed_only=True
+            )
+            confirmed = _small_window_grid(images[ref], images[band], size, either_direction=True, confirmed_only=True)
+            if grid is None and tight is None and leftover is None and confirmed is None:
+                break
+            group = [band]
+            cluster = _aligned_cluster_away(band, images, ref, size)
+            if cluster:
+                group = cluster
+            chosen = None
+            candidates = []
+            if grid is not None:
+                candidates.extend((grid, _smooth_grid(grid)))
+            if tight is not None:
+                candidates.append(tight)
+            if leftover is not None:
+                candidates.append(leftover)
+            if confirmed is not None:
+                candidates.append(confirmed)
+            for candidate in candidates:
+                corrected = {item: apply_residual(images[item], candidate) for item in group}
+                before = _pair_window_report(images[ref], images[band], size)
+                centers = before.get("confirmed_centers") or []
+                before_track = _median_ncc_at(images[ref], images[band], centers)
+                after = _pair_window_report(images[ref], corrected[band], size)
+                after_track = _median_ncc_at(images[ref], corrected[band], centers)
+                accepted_steps = [candidate]
+                if not _report_improved(before, after, before_track=before_track, after_track=after_track):
+                    cleaned = _cleanup_confirmed_leftover(images[ref], corrected[band], size, before)
+                    if cleaned is None:
+                        continue
+                    extra_steps, cleaned_band = cleaned
+                    accepted_steps.extend(extra_steps)
+                    corrected = {item: apply_residual_chain(images[item], accepted_steps) for item in group}
+                    after = _pair_window_report(images[ref], corrected[band], size)
+                    after_track = _median_ncc_at(images[ref], corrected[band], centers)
+                    if not _report_improved(before, after, before_track=before_track, after_track=after_track):
+                        continue
+                blocked = False
+                idx = names_sorted.index(band) if band in names_sorted else -1
+                neighbors = []
+                if idx >= 0:
+                    neighbors = [
+                        names_sorted[idx - 1] if idx else None,
+                        names_sorted[idx + 1] if idx + 1 < len(names_sorted) else None,
+                    ]
+                for nb in neighbors:
+                    if nb is None or nb == ref or nb not in images or nb in group:
+                        continue
+                    pair_before = _small_window_report(images[band], images[nb], size)
+                    pair_after = _small_window_report(corrected[band], images[nb], size)
+                    if pair_after["confirmed_over_2px"] > pair_before["confirmed_over_2px"]:
+                        blocked = True
+                        break
+                if blocked:
+                    continue
+                chosen = accepted_steps
+                break
+            if chosen is None:
+                break
+            for item in group:
+                for step in chosen:
+                    store(item, step)
+
+
+def _local_adjacent_small_window_pass(images: dict, ref: str, size: tuple[int, int], store) -> None:
+    """相对参考没有确认窗口时，仍收回相邻波段已经确认的 128 窗口错位。"""
+    from ms_mosaic.band_registry import wavelength_nm
+
+    names = _wavelength_names(images, ref)
+    for left, right in zip(names, names[1:]):
+        if left == ref or right == ref or left not in images or right not in images:
+            continue
+        for _ in range(4):
+            if not _needs_local_correction(images[left], images[right], size, either_direction=True):
+                break
+            left_vs = _pair_window_report(images[ref], images[left], size) if ref in images else {}
+            right_vs = _pair_window_report(images[ref], images[right], size) if ref in images else {}
+            left_n = int(left_vs.get("confirmed_over_2px") or 0)
+            right_n = int(right_vs.get("confirmed_over_2px") or 0)
+            left_far = abs((wavelength_nm(left) or 0) - (wavelength_nm(ref) or 0))
+            right_far = abs((wavelength_nm(right) or 0) - (wavelength_nm(ref) or 0))
+            if right_n > left_n or (right_n == left_n and right_far >= left_far):
+                anchor, band = left, right
+            else:
+                anchor, band = right, left
+            group = [band]
+            cluster = _aligned_cluster_away(band, images, ref, size)
+            if cluster and anchor not in cluster:
+                group = cluster
+            candidates = []
+            for kwargs in (
+                {"either_direction": True, "confirmed_only": True},
+                {"tight": True, "either_direction": True, "confirmed_only": True},
+                {"either_direction": True},
+                {"tight": True, "either_direction": True},
+            ):
+                grid = _small_window_grid(images[anchor], images[band], size, **kwargs)
+                if grid is not None:
+                    candidates.append(grid)
+            chosen = None
+            for candidate in candidates:
+                corrected = {item: apply_residual(images[item], candidate) for item in group}
+                before = _pair_window_report(images[left], images[right], size)
+                centers = before.get("confirmed_centers") or []
+                before_track = _median_ncc_at(images[left], images[right], centers)
+                after = _pair_window_report(
+                    corrected.get(left, images[left]),
+                    corrected.get(right, images[right]),
+                    size,
+                )
+                after_track = _median_ncc_at(
+                    corrected.get(left, images[left]),
+                    corrected.get(right, images[right]),
+                    centers,
+                )
+                if not _report_improved(before, after, before_track=before_track, after_track=after_track):
+                    continue
+                blocked = False
+                if ref in images:
+                    for item in group:
+                        vs_before = _pair_window_report(images[ref], images[item], size)
+                        vs_after = _pair_window_report(images[ref], corrected[item], size)
+                        if vs_after["confirmed_over_2px"] > vs_before["confirmed_over_2px"]:
+                            blocked = True
+                            break
+                if blocked:
+                    continue
+                chosen = candidate
+                break
+            if chosen is None:
+                break
+            for item in group:
+                store(item, chosen)
+
+
+def refine_color_local_residual(
+    color: np.ndarray,
+    warped: np.ndarray,
+    grid: dict | None,
+    size: tuple[int, int],
+) -> dict | list | None:
+    """在已有 Color 残差之后，按 128 窗口补局部剩余量。"""
+    src = np.asarray(warped, np.float32)
+    steps: list = []
+    if isinstance(grid, (list, tuple)):
+        steps.extend(grid)
+        src = apply_residual_chain(src, grid)
+    elif grid is not None:
+        steps.append(grid)
+        src = apply_residual(src, grid)
+    for _ in range(8):
+        if not _needs_local_correction(color, src, size, either_direction=True):
+            break
+        extra = _small_window_grid(color, src, size, either_direction=True)
+        candidates = [extra] if extra is not None else []
+        tight = _small_window_grid(color, src, size, tight=True, either_direction=True)
+        if tight is not None:
+            candidates.append(tight)
+        leftover = _small_window_grid(color, src, size, tight=True, either_direction=True, confirmed_only=True)
+        if leftover is not None:
+            candidates.append(leftover)
+        confirmed = _small_window_grid(color, src, size, either_direction=True, confirmed_only=True)
+        if confirmed is not None:
+            candidates.append(confirmed)
+        if not candidates:
+            break
+        before = _pair_window_report(color, src, size)
+        centers = before.get("confirmed_centers") or []
+        before_track = _median_ncc_at(color, src, centers)
+        accepted = None
+        for candidate in candidates:
+            corrected = apply_residual(src, candidate)
+            after = _pair_window_report(color, corrected, size)
+            after_track = _median_ncc_at(color, corrected, centers)
+            accepted_steps = [candidate]
+            if not _report_improved(before, after, before_track=before_track, after_track=after_track):
+                cleaned = _cleanup_confirmed_leftover(color, corrected, size, before)
+                if cleaned is None:
+                    continue
+                extra_steps, corrected = cleaned
+                accepted_steps.extend(extra_steps)
+                after = _pair_window_report(color, corrected, size)
+                after_track = _median_ncc_at(color, corrected, centers)
+                if not _report_improved(before, after, before_track=before_track, after_track=after_track):
+                    continue
+            accepted = (accepted_steps, corrected)
+            break
+        if accepted is None:
+            break
+        steps.extend(accepted[0])
+        src = accepted[1]
+    if not steps:
+        return None
+    if len(steps) == 1:
+        return steps[0]
+    return steps
 
 
 def _sample_grid(grid: np.ndarray, points: np.ndarray, cols: int, rows: int) -> np.ndarray:

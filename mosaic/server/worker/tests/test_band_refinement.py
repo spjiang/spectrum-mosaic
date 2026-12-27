@@ -1,9 +1,11 @@
 """受约束的局部残差修正。"""
 
 import numpy as np
+import pytest
 
 from ms_mosaic.band_refinement import (
     _official_band_grid,
+    _pair_window_report,
     _phase_pair_p95,
     apply_residual,
     apply_residual_chain,
@@ -417,6 +419,125 @@ def test_remaining_correction_closes_official_window_gap():
     assert _phase_pair_p95(corrected["800nm"], corrected["850nm"], size) <= 0.50
 
 
+def test_sample_residual_matches_applied_resize():
+    import cv2
+
+    size = (64, 48)
+    grid = {
+        "dx": np.array(
+            [
+                [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+                [0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5],
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+                [1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5],
+            ],
+            np.float32,
+        ),
+        "dy": np.zeros((4, 8), np.float32),
+        "max_shift": 10.0,
+    }
+    applied = cv2.resize(grid["dx"], (size[0], size[1]), interpolation=cv2.INTER_LINEAR)
+    points = np.array([[0.0, 0.0], [63.0, 47.0], [20.0, 10.0]], np.float32)
+    sampled = sample_residual(points, grid, size)
+    for (x, y), got in zip(points, sampled):
+        assert got[0] == pytest.approx(float(applied[int(y), int(x)]), abs=1e-4)
+
+
+def test_cluster_residual_recovers_six_pixel_agreeing_shift():
+    import cv2
+
+    ref = _texture(seed=71)
+    shifted = _shift_image(ref, 0, 6)
+    grid, members = estimate_cluster_residual(
+        ref,
+        {"550nm": ref, "750nm": shifted, "800nm": shifted.copy(), "850nm": shifted.copy()},
+        "550nm",
+        (ref.shape[1], ref.shape[0]),
+    )
+    assert grid is not None
+    assert set(members) == {"750nm", "800nm", "850nm"}
+    corrected = apply_residual(shifted, grid)
+    after = cv2.phaseCorrelate(ref, np.nan_to_num(corrected, nan=0.0))[0]
+    assert float(np.hypot(*after)) < 1.5
+
+
+def test_remaining_correction_fixes_local_shift_when_official_p95_is_low():
+    import cv2
+
+    ref = _texture(size=1024, seed=72)
+    shifted = ref.copy()
+    # 只有局部错开 6 像素。384 窗口 P95 可能仍低于 0.5，但 128 窗口应抓住并纠正。
+    shifted[640:896, 640:896] = ref[640:896, 634:890]
+    size = (ref.shape[1], ref.shape[0])
+    before_p95 = _phase_pair_p95(ref, shifted, size)
+    corrections = estimate_remaining_correction(
+        ref,
+        {"450nm": shifted, "550nm": ref, "650nm": ref.copy()},
+        "550nm",
+        size,
+    )
+    assert "450nm" in corrections
+    corrected = _apply_correction(shifted, corrections["450nm"])
+    patch = (slice(680, 860), slice(680, 860))
+    before = cv2.phaseCorrelate(ref[patch], shifted[patch])[0]
+    after = cv2.phaseCorrelate(ref[patch], np.nan_to_num(corrected[patch], nan=0.0))[0]
+    assert float(np.hypot(*before)) > 4.0
+    assert float(np.hypot(*after)) < 2.0
+    # 局部 6 像素错位仍可能把 384 窗口 P95 抬高；这里只要求局部被纠正。
+    assert before_p95 is None or before_p95 > 0.5
+
+
+def test_color_local_residual_recovers_shift_left_by_weak_global_grid():
+    import cv2
+
+    from ms_mosaic.band_refinement import refine_color_local_residual
+
+    color = _texture(size=768, seed=73)
+    warped = color.copy()
+    warped[384:640, 384:640] = color[384:640, 372:628]
+    size = (color.shape[1], color.shape[0])
+    weak = {
+        "dx": np.zeros((8, 8), np.float32),
+        "dy": np.zeros((8, 8), np.float32),
+        "max_shift": 10.0,
+    }
+    grid = refine_color_local_residual(color, warped, weak, size)
+    assert grid is not None
+    corrected = _apply_correction(warped, grid)
+    patch = (slice(420, 600), slice(420, 600))
+    before = cv2.phaseCorrelate(color[patch], warped[patch])[0]
+    after = cv2.phaseCorrelate(color[patch], np.nan_to_num(corrected[patch], nan=0.0))[0]
+    assert float(np.hypot(*before)) > 8.0
+    assert float(np.hypot(*after)) < 2.5
+    from ms_mosaic.band_refinement import _small_window_report
+
+    before_report = _small_window_report(color, warped, size)
+    after_report = _small_window_report(color, corrected, size)
+    assert after_report["confirmed_over_2px"] < before_report["confirmed_over_2px"]
+    assert after_report["confirmed_over_2px"] == 0
+
+
+def test_residual_chain_flattens_nested_color_and_cluster_steps():
+    image = _texture(size=256, seed=75)
+    first = {"dx": np.full((6, 6), 1.0, np.float32), "dy": np.zeros((6, 6), np.float32), "max_shift": 3.0}
+    second = {"dx": np.zeros((6, 6), np.float32), "dy": np.full((6, 6), 0.5, np.float32), "max_shift": 3.0}
+    nested = apply_residual_chain(image, [first, [second]])
+    sequential = apply_residual_chain(image, [first, second])
+    np.testing.assert_allclose(nested, sequential, equal_nan=True)
+
+
+def test_compose_residual_chain_matches_sequential_on_constant_shift():
+    from ms_mosaic.band_refinement import compose_residual_chain
+
+    image = _texture(size=256, seed=74)
+    first = {"dx": np.full((6, 6), 1.0, np.float32), "dy": np.zeros((6, 6), np.float32), "max_shift": 3.0}
+    second = {"dx": np.zeros((6, 6), np.float32), "dy": np.full((6, 6), 0.5, np.float32), "max_shift": 3.0}
+    sequential = apply_residual_chain(image, [first, second])
+    composed = apply_residual(image, compose_residual_chain([first, second]))
+    finite = np.isfinite(sequential) & np.isfinite(composed)
+    assert float(np.nanmax(np.abs(sequential[finite] - composed[finite]))) < 1.5
+
+
 def test_compose_residual_adds_two_grids():
     base = {"dx": np.full((4, 4), 1.0, np.float32), "dy": np.zeros((4, 4), np.float32), "max_shift": 10.0}
     extra = {"dx": np.full((2, 2), 0.5, np.float32), "dy": np.full((2, 2), -0.25, np.float32), "max_shift": 3.0}
@@ -425,3 +546,98 @@ def test_compose_residual_adds_two_grids():
     assert merged["dx"].shape == (4, 4)
     assert abs(float(np.median(merged["dx"])) - 1.5) < 0.05
     assert abs(float(np.median(merged["dy"])) + 0.25) < 0.05
+
+
+def test_source_windows_use_denser_step_than_mosaic_qa():
+    from ms_mosaic.band_alignment_qa import _window_origins
+    from ms_mosaic.band_refinement import LOCAL_WINDOW_STEP, _small_window_report
+
+    half = _window_origins(512, 512, 128)
+    dense = _window_origins(512, 512, 128, LOCAL_WINDOW_STEP)
+    assert (32, 0) in dense
+    assert (32, 0) not in half
+    assert len(dense) > len(half)
+    ref = _texture(size=512, seed=80)
+    report = _small_window_report(ref, ref, (512, 512))
+    assert report["count"] > len(half)
+
+
+def test_color_local_correction_starts_when_only_reverse_windows_confirm(monkeypatch):
+    from ms_mosaic import band_refinement as br
+
+    color = np.ones((32, 32), np.float32)
+    src = np.ones((32, 32), np.float32)
+
+    def fake_report(reference, image, size):
+        if reference is color:
+            return {"confirmed_over_2px": 0, "max_confirmed_px": 0.0, "count": 4, "p95": 0.2}
+        return {"confirmed_over_2px": 1, "max_confirmed_px": 8.0, "count": 4, "p95": 0.2}
+
+    monkeypatch.setattr(br, "_small_window_report", fake_report)
+    assert br._needs_local_correction(color, src, (32, 32)) is False
+    assert br._needs_local_correction(color, src, (32, 32), either_direction=True) is True
+
+
+def test_local_residual_rejects_shift_that_only_hides_confirmed_windows():
+    from ms_mosaic.band_refinement import _report_improved
+
+    before = {"confirmed_over_2px": 2, "max_confirmed_px": 12.0}
+    after = {"confirmed_over_2px": 0, "max_confirmed_px": 0.0}
+    assert _report_improved(before, after, before_track=12.0, after_track=18.0) is False
+    assert _report_improved(before, after, before_track=12.0, after_track=1.2) is True
+
+
+def test_low_response_confirmed_window_is_counted_and_sampled(monkeypatch):
+    from ms_mosaic.band_alignment_qa import _phase_shift
+    from ms_mosaic.band_refinement import _small_window_report, _window_shift_sample
+
+    ref = _texture(size=256, seed=81)
+    shifted = np.roll(ref, 8, axis=1)
+    real_phase = _phase_shift
+
+    def low_response_phase(a, b):
+        dx, dy, _response = real_phase(a, b)
+        return dx, dy, 0.16
+
+    monkeypatch.setattr("ms_mosaic.band_alignment_qa._phase_shift", low_response_phase)
+    report = _small_window_report(ref, shifted, (256, 256))
+    assert report["confirmed_over_2px"] >= 1
+    sample = _window_shift_sample(ref[32:160, 32:160], shifted[32:160, 32:160])
+    assert sample is not None
+    assert abs(sample[0]) > 2.0
+
+
+def test_adjacent_local_shift_is_corrected_when_reference_windows_are_unconfirmed(monkeypatch):
+    """相对参考的 128 窗口没有确认时，仍要收回邻对上已经确认的局部错位。"""
+    import cv2
+
+    from ms_mosaic import band_refinement as br
+
+    ref = _texture(size=1024, seed=95)
+    band750 = ref.copy()
+    band800 = ref.copy()
+    band800[700:860, 700:860] = ref[700:860, 697:857]
+    size = (1024, 1024)
+    real_needs = br._needs_local_correction
+
+    def only_adjacent(reference, image, size, either_direction=False):
+        if reference is ref or image is ref:
+            return False
+        return real_needs(reference, image, size, either_direction=either_direction)
+
+    monkeypatch.setattr(br, "_needs_local_correction", only_adjacent)
+    corrections = estimate_remaining_correction(
+        ref,
+        {"550nm": ref, "750nm": band750, "800nm": band800},
+        "550nm",
+        size,
+    )
+    assert "800nm" in corrections
+    corrected = _apply_correction(band800, corrections["800nm"])
+    before = _pair_window_report(band750, band800, size)
+    after = _pair_window_report(band750, corrected, size)
+    assert before["confirmed_over_2px"] > 0
+    assert after["confirmed_over_2px"] == 0
+    patch = (slice(720, 840), slice(720, 840))
+    shift = cv2.phaseCorrelate(band750[patch], np.nan_to_num(corrected[patch], nan=0.0))[0]
+    assert float(np.hypot(*shift)) < 1.5

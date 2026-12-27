@@ -337,6 +337,252 @@ def test_stage_clock_skips_the_dead_gap():
     assert totals["S2_at"] > 15 * 60
 
 
+def test_s5_align_steps_show_match_review_residual_and_qa():
+    text = """
+2026-12-24 11:34:57,929 INFO job abc start S5_ortho 正射波段 ('Color', '450nm', '550nm')
+2026-12-24 11:35:00 波段配准：249 次曝光，各波段先对 550nm，并计算相邻波段关系，550nm 再对 Color，12 进程
+2026-12-24 11:40:00 波段配准：逐曝光匹配 120/249
+2026-12-24 11:53:20 波段配准：450nm → 550nm 249/249 次曝光直接对上，中位偏移 (-4.7, -3.9) px
+2026-12-24 11:53:20 波段配准：13 张偏离中位关系的候选进入影像复核
+2026-12-24 11:53:30 波段配准：影像复核 10/13
+2026-12-24 11:53:48 波段配准：开始逐曝光局部残差，249 次曝光，12 进程
+2026-12-24 12:10:00 波段配准：局部残差 80/249
+2026-12-24 12:43:25 波段配准：249/249 次曝光 550nm → Color 直接对上，0 次借最近曝光；直接采用 984 张，复核后保留 13 张，相邻波段桥接 497 张，0 张多光谱用中位关系（低置信）；7/7 个波段参与；局部残差采用 221 次曝光，跳过 28 次，簇残差采用 249 次曝光
+2026-12-24 12:43:25 多光谱正射几何共用 450nm/550nm，6 进程。拼接线在参考波段上图割一次
+2026-12-24 12:43:26 正射多光谱（几何共用 450nm/550nm）：1330 块，5 进程，单进程估 2480 MB
+2026-12-24 13:10:57 正射多光谱（几何共用 450nm/550nm） 1330/1330 块
+2026-12-24 13:10:58 多光谱正射计算完成，1652.3s
+2026-12-24 13:11:26 已写出 Orthomosaic_pix_surf_group2.tif（550nm 完成）
+2026-12-24 13:12:33 === 正射 Orthomosaic_pix_surf_group0.tif (Color)  249 张 ===
+2026-12-24 13:15:16 正射 Orthomosaic_pix_surf_group0.tif (Color) 1330/1330 块
+2026-12-24 13:15:43 已写出 Orthomosaic_pix_surf_group0.tif（Color 完成）
+2026-12-24 13:16:58 通道对齐检查：passed，未通过项 无，详见 channel_alignment.json
+2026-12-24 13:16:58 通道对齐 450nm vs 550nm：可测 1459 个窗口，中位 0.15 px，P95 0.39 px，复核确认超过 2 px 的窗口 0 个，低响应 11 个
+"""
+    ortho = parse_stage_steps(text)["S5_ortho"]
+    names = [s["name"] for s in ortho]
+    assert names[:5] == ["正射波段", "波段匹配", "影像复核", "局部残差", "波段配准"]
+    match = next(s for s in ortho if s["name"] == "波段匹配")
+    assert "249 次曝光" in match["detail"]
+    assert "12 个进程" in match["detail"]
+    assert "450nm 249/249" in match["detail"]
+    assert match["elapsed_s"] == 1100.0
+    review = next(s for s in ortho if s["name"] == "影像复核")
+    assert "13 张" in review["detail"]
+    assert review["elapsed_s"] == 28.0
+    residual = next(s for s in ortho if s["name"] == "局部残差")
+    assert "249 次曝光" in residual["detail"]
+    assert residual["elapsed_s"] == 2977.0
+    summary = next(s for s in ortho if s["name"] == "波段配准")
+    assert "局部残差采用 221 次曝光" in summary["detail"]
+    assert (summary["elapsed_s"] or 0) < 2
+    assert "参考 550nm" in match["detail"]
+    assert "再对 Color" in match["detail"]
+    shared = next(s for s in ortho if s["name"] == "多光谱正射")
+    assert "5 个进程" in shared["detail"]
+    color = next(s for s in ortho if s["name"] == "正射 Color")
+    assert color["elapsed_s"] == 190.0
+    qa = next(s for s in ortho if s["name"] == "通道对齐")
+    assert "passed" in qa["detail"]
+    assert "450nm vs 550nm P95 0.39 px" in qa["detail"]
+
+
+def test_s5_running_residual_stays_visible_with_progress():
+    text = """
+2026-12-24 11:34:57,929 INFO job abc start S5_ortho 正射波段 ('Color', '550nm')
+2026-12-24 11:35:00 波段配准：249 次曝光，各波段先对 550nm，并计算相邻波段关系，550nm 再对 Color，12 进程
+2026-12-24 11:53:20 波段配准：450nm → 550nm 249/249 次曝光直接对上，中位偏移 (-4.7, -3.9) px
+2026-12-24 11:53:48 波段配准：开始逐曝光局部残差，249 次曝光，12 进程
+2026-12-24 12:10:00 波段配准：局部残差 80/249
+"""
+    now = datetime(2026, 12, 24, 12, 20, tzinfo=timezone.utc)
+    ortho = parse_stage_steps(text, current_stage="S5_ortho", running=True, now=now)["S5_ortho"]
+    residual = next(s for s in ortho if s["name"] == "局部残差")
+    assert residual["status"] == "running"
+    assert "已完成 80/249" in residual["detail"]
+    assert residual["elapsed_s"] == 1572.0
+    match = next(s for s in ortho if s["name"] == "波段匹配")
+    assert match["status"] == "done"
+
+
+def test_running_children_show_what_the_current_step_is_doing():
+    """运行中的子节点要留下正在做的事和进度，不能提前收成已完成，也不能只剩空名字。"""
+    now = datetime(2026, 12, 24, 12, 20, tzinfo=timezone.utc)
+
+    extract = parse_stage_steps(
+        """
+2026-12-24 11:25:07,373 INFO job abc start S2_at 空三 / 稀疏重建
+2026-12-24 11:25:09 曝光 249 → 可用 249（过滤 {}），影像 1992 张（含各波段）
+2026-12-24 11:25:09 候选像对 1453 对（按 1 个波段组内选对）
+2026-12-24 11:25:09 空三并行 9 进程
+2026-12-24 11:25:09 特征提取：未安装 GPU 运行库，使用 CPU
+2026-12-24 11:25:10 匹配：CPU FLANN，9 进程
+2026-12-24 11:25:55 已提取 142/249 张，已匹配 593/1453 对，用时 45 秒
+""",
+        current_stage="S2_at",
+        running=True,
+        now=now,
+    )["S2_at"]
+    feature = next(s for s in extract if s["name"] == "特征提取")
+    matched = next(s for s in extract if s["name"] == "像对匹配")
+    assert feature["status"] == "running"
+    assert matched["status"] == "running"
+    assert "已完成 142/249" in feature["detail"]
+    assert "已完成 593/1453" in matched["detail"]
+    assert all(s["name"] != "连接点" for s in extract)
+
+    coarse = parse_stage_steps(
+        """
+2026-12-24 11:28:56,534 INFO job abc start S3_dense 密集匹配
+2026-12-24 11:28:56 高程搜索半宽 8.0 m（由稀疏点起伏估计）
+2026-12-24 11:29:14 粗格网搜索 ±8.0 m × 48 层（层间距 0.34 m）
+2026-12-24 11:29:14 粗格网密集匹配：格网 1633x1801 @ 0.3730 m，±8.0 m × 48 层
+2026-12-24 11:29:14 粗格网密集匹配：25 块，9 进程，单进程估 812 MB
+2026-12-24 11:29:19 粗格网密集匹配 10/25 块。半全局聚合 CPU 累计计算 1.3 秒
+""",
+        current_stage="S3_dense",
+        running=True,
+        now=now,
+    )["S3_dense"]
+    coarse_step = next(s for s in coarse if s["name"] == "粗格网")
+    assert coarse_step["status"] == "running"
+    assert "1633x1801" in coarse_step["detail"]
+    assert "9 个进程" in coarse_step["detail"]
+    assert "已完成 10/25" in coarse_step["detail"]
+
+    fine = parse_stage_steps(
+        """
+2026-12-24 11:28:56,534 INFO job abc start S3_dense 密集匹配
+2026-12-24 11:29:47 粗格网解出 11.1%，细格网搜索 ±8.0 m × 2 轮
+2026-12-24 11:29:47 密集匹配：格网 6531x7205 @ 0.0932 m，±8.0 m × 48 层
+2026-12-24 11:29:47 密集匹配：342 块，9 进程，单进程估 980 MB
+2026-12-24 11:30:44 密集匹配 100/342 块。半全局聚合 CPU 累计计算 28.2 秒
+""",
+        current_stage="S3_dense",
+        running=True,
+        now=now,
+    )["S3_dense"]
+    fine_step = next(s for s in fine if s["name"] == "细格网")
+    assert fine_step["status"] == "running"
+    assert "6531x7205" in fine_step["detail"]
+    assert "9 个进程" in fine_step["detail"]
+    assert "已完成 100/342" in fine_step["detail"]
+
+    matching = parse_stage_steps(
+        """
+2026-12-24 11:34:57,929 INFO job abc start S5_ortho 正射波段 ('Color', '550nm')
+2026-12-24 11:35:00 波段配准：249 次曝光，各波段先对 550nm，并计算相邻波段关系，550nm 再对 Color，12 进程
+2026-12-24 11:40:00 波段配准：逐曝光匹配 120/249
+""",
+        current_stage="S5_ortho",
+        running=True,
+        now=now,
+    )["S5_ortho"]
+    match = next(s for s in matching if s["name"] == "波段匹配")
+    assert match["status"] == "running"
+    assert "249 次曝光" in match["detail"]
+    assert "已完成 120/249" in match["detail"]
+
+    shared = parse_stage_steps(
+        """
+2026-12-24 11:34:57,929 INFO job abc start S5_ortho 正射波段 ('Color', '550nm')
+2026-12-24 12:43:25 多光谱正射几何共用 450nm/550nm，6 进程。拼接线在参考波段上图割一次
+2026-12-24 12:43:26 正射多光谱（几何共用 450nm/550nm）：1330 块，5 进程，单进程估 2480 MB
+2026-12-24 12:50:00 正射多光谱（几何共用 450nm/550nm） 400/1330 块
+""",
+        current_stage="S5_ortho",
+        running=True,
+        now=now,
+    )["S5_ortho"]
+    ms = next(s for s in shared if s["name"] == "多光谱正射")
+    assert ms["status"] == "running"
+    assert "5 个进程" in ms["detail"]
+    assert "已完成 400/1330" in ms["detail"]
+
+    color = parse_stage_steps(
+        """
+2026-12-24 11:34:57,929 INFO job abc start S5_ortho 正射波段 ('Color', '550nm')
+2026-12-24 13:12:33 === 正射 Orthomosaic_pix_surf_group0.tif (Color)  249 张 ===
+2026-12-24 13:14:00 正射 Orthomosaic_pix_surf_group0.tif (Color) 800/1330 块
+""",
+        current_stage="S5_ortho",
+        running=True,
+        now=now,
+    )["S5_ortho"]
+    color_step = next(s for s in color if s["name"] == "正射 Color")
+    assert color_step["status"] == "running"
+    assert "249 张" in color_step["detail"]
+    assert "已完成 800/1330" in color_step["detail"]
+
+    qa = parse_stage_steps(
+        """
+2026-12-24 11:34:57,929 INFO job abc start S5_ortho 正射波段 ('Color', '550nm')
+2026-12-24 13:15:43 已写出 Orthomosaic_pix_surf_group0.tif（Color 完成）
+2026-12-24 13:15:44 通道对齐检查：开始检查已写出的正射波段
+""",
+        current_stage="S5_ortho",
+        running=True,
+        now=now,
+    )["S5_ortho"]
+    qa_step = next(s for s in qa if s["name"] == "通道对齐")
+    assert qa_step["status"] == "running"
+    assert "已写出的正射波段" in qa_step["detail"]
+
+
+def test_finished_progress_is_cleared_after_the_step_closes():
+    text = """
+2026-12-24 11:25:07,373 INFO job abc start S2_at 空三 / 稀疏重建
+2026-12-24 11:25:09 候选像对 1453 对（按 1 个波段组内选对）
+2026-12-24 11:25:09 空三并行 9 进程
+2026-12-24 11:25:09 特征提取：未安装 GPU 运行库，使用 CPU
+2026-12-24 11:25:10 匹配：CPU FLANN，9 进程
+2026-12-24 11:25:55 已提取 142/249 张，已匹配 593/1453 对，用时 45 秒
+2026-12-24 11:26:50 特征提取 249 张，96.8s（与匹配重叠）
+2026-12-24 11:26:50 匹配 1275/1453 对成功，100.8s
+2026-12-24 11:26:51 连接点 124058 条，观测 337911，平均轨迹长 2.72
+2026-12-24 11:26:52 连接点已释放
+2026-12-24 11:28:56,534 INFO job abc start S3_dense 密集匹配
+2026-12-24 11:29:14 粗格网密集匹配：格网 1633x1801 @ 0.3730 m
+2026-12-24 11:29:14 粗格网密集匹配：25 块，9 进程
+2026-12-24 11:29:19 粗格网密集匹配 10/25 块
+2026-12-24 11:29:47 粗格网解出 11.1%，细格网搜索 ±8.0 m × 2 轮
+2026-12-24 11:29:47 密集匹配：格网 6531x7205 @ 0.0932 m
+2026-12-24 11:29:47 密集匹配：342 块，9 进程
+2026-12-24 11:30:44 密集匹配 100/342 块
+2026-12-24 11:34:03 密集匹配 342/342 块
+2026-12-24 11:34:57,929 INFO job abc start S5_ortho 正射波段 ('Color', '550nm')
+2026-12-24 12:43:25 多光谱正射几何共用 450nm/550nm，6 进程。拼接线在参考波段上图割一次
+2026-12-24 12:43:26 正射多光谱（几何共用 450nm/550nm）：1330 块，5 进程
+2026-12-24 12:50:00 正射多光谱（几何共用 450nm/550nm） 400/1330 块
+2026-12-24 13:10:57 正射多光谱（几何共用 450nm/550nm） 1330/1330 块
+2026-12-24 13:10:58 多光谱正射计算完成，1652.3s
+2026-12-24 13:12:33 === 正射 Orthomosaic_pix_surf_group0.tif (Color)  249 张 ===
+2026-12-24 13:14:00 正射 Orthomosaic_pix_surf_group0.tif (Color) 800/1330 块
+2026-12-24 13:15:43 已写出 Orthomosaic_pix_surf_group0.tif（Color 完成）
+2026-12-24 13:15:44 通道对齐检查：开始检查已写出的正射波段
+2026-12-24 13:16:58 通道对齐检查：passed，未通过项 无，详见 channel_alignment.json
+"""
+    stages = parse_stage_steps(text)
+    feature = next(s for s in stages["S2_at"] if s["name"] == "特征提取")
+    assert feature["detail"] == "249 张，（与匹配重叠） · 9 个进程"
+    assert sum(1 for s in stages["S2_at"] if s["name"] == "特征提取") == 1
+    assert sum(1 for s in stages["S2_at"] if s["name"] == "像对匹配") == 1
+    assert sum(1 for s in stages["S2_at"] if s["name"] == "连接点") == 1
+    coarse = next(s for s in stages["S3_dense"] if s["name"] == "粗格网")
+    assert "11.1%" in coarse["detail"]
+    assert "10/25" not in coarse["detail"]
+    fine = next(s for s in stages["S3_dense"] if s["name"] == "细格网")
+    assert "100/342" not in fine["detail"]
+    assert "9 个进程" in fine["detail"]
+    ms = next(s for s in stages["S5_ortho"] if s["name"] == "多光谱正射")
+    assert "400/1330" not in ms["detail"]
+    color = next(s for s in stages["S5_ortho"] if s["name"] == "正射 Color")
+    assert "800/1330" not in color["detail"]
+    qa = next(s for s in stages["S5_ortho"] if s["name"] == "通道对齐")
+    assert "passed" in qa["detail"]
+    assert sum(1 for s in stages["S5_ortho"] if s["name"] == "通道对齐") == 1
+
+
 def test_stage_clock_skips_sleep_gap_within_one_stage():
     """Maintenance Sleep 等：同一阶段两条日志之间超过 120s 的空档不计入。"""
     text = """

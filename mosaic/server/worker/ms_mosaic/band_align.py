@@ -23,7 +23,7 @@ import json
 import multiprocessing
 from collections import Counter
 from collections.abc import Callable
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -42,7 +42,7 @@ MAX_SHIFT_FRAC = 0.15
 MAX_PERSPECTIVE = 1e-4
 # 与全测区中位关系相差超过这个距离时进入复核，不再直接改用中位关系。
 MAX_BAND_JUMP_PX = 15.0
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 
 # 复核时要求匹配点铺开，避免局部聚集或重复纹理支撑一个外推失真的单应。
 MIN_REVIEW_CELLS = 8
@@ -62,6 +62,15 @@ MIN_IMAGE_WINDOWS = 4
 MIN_PHASE_RESPONSE = 0.08
 MAX_IMAGE_SHIFT_PX = 1.0
 MAX_IMAGE_P90_PX = 2.0
+PROGRESS_EVERY = 10
+
+
+def _log_pool_progress(log, label: str, done: int, total: int) -> None:
+    """多进程任务按完成数报进度，避免整段计算结束前日志停住。"""
+    if total <= 0:
+        return
+    if done == 1 or done == total or done % PROGRESS_EVERY == 0:
+        log(f"{label} {done}/{total}")
 
 
 @dataclass
@@ -273,12 +282,26 @@ def _shot_worker(job):
             pairs[key] = {"H": entry[0], "n": entry[1], "quality": q}
     if ref == primary or primary not in feats or ref not in feats:
         H, n = np.eye(3), 10**6
+        quality[primary] = {
+            "cells": 12,
+            "hull": 1.0,
+            "ratio": 1.0,
+            "p90": 0.0,
+            "holdout_n": 8,
+            "holdout_p90": 0.0,
+            "unique_dst": 1.0,
+            "forward_backward": 0.0,
+        }
     else:
-        H, n = _fit(*_match(feats[ref], feats[primary]))
+        entry, q, sample = _estimate_pair(feats[ref], feats[primary], size)
+        H = None if entry[0] is None else np.asarray(entry[0], float)
+        n = int(entry[1])
+        quality[primary] = q
+        samples[primary] = sample
     return (
         int(shot),
         bands,
-        [None if H is None else H.tolist(), n],
+        [None if H is None else np.asarray(H, float).tolist(), n],
         quality,
         samples,
         pairs,
@@ -423,6 +446,28 @@ def _direct_review_ok(quality: dict | None) -> bool:
         ratio=MIN_REVIEW_RATIO,
         p90=2.0,
     )
+
+
+def _direct_accept_ok(H: np.ndarray | None, n: int, quality: dict | None, size: tuple[int, int]) -> bool:
+    """直接匹配无论是否接近中位关系，都要过内点、几何和空间分布检查。"""
+    return n >= MIN_BAND_INLIERS and _geometry_ok(H, quality, size) and _direct_review_ok(quality)
+
+
+def _color_accept_ok(H: np.ndarray | None, n: int, quality: dict | None, size: tuple[int, int]) -> bool:
+    """参考波段到 Color 的单应影响全部多光谱，检查不能只看内点数。"""
+    if n < MIN_COLOR_INLIERS or not _geometry_ok(H, quality, size):
+        return False
+    quality = quality or {}
+    if int(quality.get("cells") or 0) < 6:
+        return False
+    if float(quality.get("hull") or 0.0) < 0.25:
+        return False
+    hold_n = int(quality.get("holdout_n") or 0)
+    hold_p90 = quality.get("holdout_p90")
+    # Color 与多光谱纹理不同，留出误差略宽于多光谱之间的 2.5 px。超过 3 px 才拒绝本曝光自己的单应。
+    if hold_n >= 8 and (hold_p90 is None or float(hold_p90) > 3.0):
+        return False
+    return True
 
 
 def _link_ok(H: np.ndarray | None, n: int, quality: dict | None, size: tuple[int, int]) -> bool:
@@ -796,7 +841,10 @@ def estimate_alignment(
         jobs = [(s, ref, usable[s], fdir, max_features, tuple(color_size), primary) for s in sorted(usable)]
         raw = {}
         with ProcessPoolExecutor(max_workers=max(1, int(workers)), mp_context=ctx, initializer=_init_worker) as pool:
-            for shot, bands, color, quality, samples, pairs in pool.map(_shot_worker, jobs, chunksize=2):
+            done = 0
+            futures = [pool.submit(_shot_worker, job) for job in jobs]
+            for fut in as_completed(futures):
+                shot, bands, color, quality, samples, pairs = fut.result()
                 raw[str(shot)] = {
                     "bands": bands,
                     "color": color,
@@ -805,6 +853,8 @@ def estimate_alignment(
                     "pairs": pairs,
                     "ref": ref,
                 }
+                done += 1
+                _log_pool_progress(log, "波段配准：逐曝光匹配", done, len(jobs))
         _save_cache(cache_path, key, raw)
 
     def _ok(entry, min_n):
@@ -824,7 +874,8 @@ def estimate_alignment(
             if H is not None and band in per_band:
                 per_band[band][shot] = H
         H = _ok(entry["color"], MIN_COLOR_INLIERS)
-        if H is not None:
+        color_quality = (entry.get("quality") or {}).get(primary) or {}
+        if H is not None and _color_accept_ok(H, int(entry["color"][1]), color_quality, color_size):
             color_h[shot] = H
     if not color_h:
         log(f"波段配准：{ref} 与 {primary} 没有一次曝光能对上，退回按主波段外方位直接迁移")
@@ -875,12 +926,20 @@ def estimate_alignment(
             mp_context=ctx,
             initializer=_init_worker,
         ) as pool:
-            for item_key, result in pool.map(_review_worker, review_jobs, chunksize=1):
+            done = 0
+            futures = [pool.submit(_review_worker, job) for job in review_jobs]
+            for fut in as_completed(futures):
+                item_key, result = fut.result()
                 reviews[item_key] = result
+                done += 1
+                _log_pool_progress(log, "波段配准：影像复核", done, len(review_jobs))
 
     align = BandAlignment(size=color_size, ref_band=ref, rig=rig)
     residual_used = 0
     residual_skipped = 0
+    residual_skips: dict[str, str] = {}
+    residual_reports: dict[str, dict] = {}
+    source_small_windows: dict[str, dict] = {}
     cluster_used = 0
     cycle_checked = 0
     cycle_over_2px = 0
@@ -896,12 +955,19 @@ def estimate_alignment(
     )
 
     for shot in sorted(usable):
+        entry = raw[str(shot)]
         G = color_h.get(shot)
         if G is None:
-            near = int(ordered[np.argmin(np.abs(ordered - shot))])
-            G = color_h[near]
-            align.borrowed[shot] = near
-        entry = raw[str(shot)]
+            own = _ok(entry["color"], MIN_COLOR_INLIERS)
+            if own is not None and _geometry_ok(own, (entry.get("quality") or {}).get(primary) or {}, color_size):
+                # 本曝光已有可用单应时，不用邻近曝光替换。邻近曝光的 Color 偏移可差几十像素。
+                G = own
+                align.low_confidence += 1
+            else:
+                near = int(ordered[np.argmin(np.abs(ordered - shot))])
+                G = color_h[near]
+                align.borrowed[shot] = near
+                align.low_confidence += 1
         chosen: dict[str, tuple[np.ndarray, str, dict]] = {ref: (np.eye(3), "reference", {"reliable": True})}
 
         for band in spectral_order:
@@ -931,11 +997,7 @@ def estimate_alignment(
                 "gap_to_median_px": None if gap is None or not np.isfinite(gap) else round(float(gap), 3),
                 "quality": quality,
             }
-            accepted_direct = (
-                direct is not None
-                and direct_n >= MIN_BAND_INLIERS
-                and _geometry_ok(direct, quality, color_size)
-            )
+            accepted_direct = _direct_accept_ok(direct, direct_n, quality, color_size)
             decision = None
             B = None
 
@@ -1056,12 +1118,26 @@ def estimate_alignment(
                 (shot, paths, chosen, G, ref, primary, color_size)
                 for shot, paths, chosen, G in residual_jobs
             ]
-            residual_results = dict(
-                (shot, (residual, cluster))
-                for shot, residual, cluster in pool.map(_shot_residual_worker, packed, chunksize=1)
-            )
+            residual_results = {}
+            done = 0
+            futures = [pool.submit(_shot_residual_worker, job) for job in packed]
+            for fut in as_completed(futures):
+                shot, residual, cluster, skip_reason, source = fut.result()
+                residual_results[shot] = (residual, cluster, skip_reason, source)
+                done += 1
+                _log_pool_progress(log, "波段配准：局部残差", done, len(packed))
         for shot, paths, chosen, G in residual_jobs:
-            residual, cluster = residual_results[shot]
+            residual, cluster, skip_reason, source = residual_results[shot]
+            source_small_windows[str(shot)] = source or {}
+            max_remain = 0.0
+            for stats in (source or {}).values():
+                if isinstance(stats, dict):
+                    max_remain = max(max_remain, float(stats.get("max_confirmed_px") or 0.0))
+            residual_reports[str(shot)] = {
+                "used": residual is not None,
+                "skip_reason": None if residual is not None else (skip_reason or residual_skip_reason(None, None, False)),
+                "max_source_confirmed_px": round(max_remain, 3),
+            }
             if residual is not None:
                 residual_used += 1
                 for band in paths:
@@ -1072,6 +1148,7 @@ def estimate_alignment(
                         align.residuals[band_idx] = residual
             else:
                 residual_skipped += 1
+                residual_skips[str(shot)] = skip_reason or residual_skip_reason(None, None, False)
             if cluster:
                 cluster_used += 1
                 for band, steps in cluster.items():
@@ -1100,6 +1177,9 @@ def estimate_alignment(
         "color_borrowed": len(align.borrowed),
         "residual_used": residual_used,
         "residual_skipped": residual_skipped,
+        "residual_skips": residual_skips,
+        "residual_reports": residual_reports,
+        "source_small_windows": source_small_windows,
         "cluster_residual_used": cluster_used,
         "cycle_checked": cycle_checked,
         "cycle_over_2px": cycle_over_2px,
@@ -1181,6 +1261,71 @@ def _accumulate_cycle(entry, chosen, ref, size, checked, over, max_gap, interior
     return checked, over, max_gap, interior_over, interior_max
 
 
+def residual_skip_reason(grid, error: str | None, used: bool) -> str | None:
+    if used and grid is not None:
+        return None
+    if error:
+        return f"残差估计失败：{error}"
+    return "纹理不足或留出验收未通过，跳过局部残差"
+
+
+def inspect_source_alignment(images: dict, ref: str, primary: str) -> dict:
+    """源片在单应和残差之后的 128 窗口检查。"""
+    from ms_mosaic.band_refinement import _gray_image, _pair_window_report
+
+    report = {}
+    if ref not in images:
+        return report
+    ref_img = _gray_image(images[ref])
+    size = (ref_img.shape[1], ref_img.shape[0])
+    for band, image in images.items():
+        if band == ref:
+            continue
+        target = ref_img
+        warped = _gray_image(image)
+        if warped.shape != target.shape:
+            continue
+        stats = _pair_window_report(target, warped, size)
+        report[band] = {
+            "confirmed_over_2px": int(stats.get("confirmed_over_2px") or 0),
+            "max_confirmed_px": float(stats.get("max_confirmed_px") or 0.0),
+            "count": int(stats.get("count") or 0),
+            "p95": stats.get("p95"),
+        }
+    if primary in images and primary != ref:
+        color = _gray_image(images[primary])
+        if color.shape == ref_img.shape:
+            stats = _pair_window_report(color, ref_img, size)
+            report[f"{ref}->{primary}"] = {
+                "confirmed_over_2px": int(stats.get("confirmed_over_2px") or 0),
+                "max_confirmed_px": float(stats.get("max_confirmed_px") or 0.0),
+                "count": int(stats.get("count") or 0),
+                "p95": stats.get("p95"),
+            }
+            report[primary] = dict(report[f"{ref}->{primary}"])
+    from ms_mosaic.band_registry import wavelength_nm
+
+    spectral = sorted(
+        (band for band in images if wavelength_nm(band) is not None),
+        key=lambda band: wavelength_nm(band) or 0,
+    )
+    for left, right in zip(spectral, spectral[1:]):
+        if left == ref or right == ref:
+            continue
+        left_img = _gray_image(images[left])
+        right_img = _gray_image(images[right])
+        if left_img.shape != right_img.shape:
+            continue
+        stats = _pair_window_report(left_img, right_img, (left_img.shape[1], left_img.shape[0]))
+        report[f"{right}->{left}"] = {
+            "confirmed_over_2px": int(stats.get("confirmed_over_2px") or 0),
+            "max_confirmed_px": float(stats.get("max_confirmed_px") or 0.0),
+            "count": int(stats.get("count") or 0),
+            "p95": stats.get("p95"),
+        }
+    return report
+
+
 def _shot_residual_worker(job):
     shot, paths, chosen, G, ref, primary, size = job
     G = np.asarray(G, float)
@@ -1188,16 +1333,23 @@ def _shot_residual_worker(job):
         band: (np.asarray(item[0], float), item[1], item[2])
         for band, item in chosen.items()
     }
-    residual = _shot_residual(paths, ref, primary, G, size)
+    residual, skip_reason = _shot_residual(paths, ref, primary, G, size)
     cluster = _shot_cluster_residual(paths, chosen_np, ref, primary, G, residual, size)
-    return shot, residual, cluster
+    source = _shot_source_report(paths, chosen_np, ref, primary, G, residual, cluster, size)
+    return shot, residual, cluster, skip_reason, source
 
 
 def _shot_residual(paths: dict, ref: str, primary: str, H: np.ndarray, size: tuple[int, int]):
     """估计参考波段到几何主波段的局部残差。纹理不足时返回 None。"""
     if ref not in paths or primary not in paths or ref == primary:
-        return None
-    from ms_mosaic.band_refinement import apply_residual, fit_residual_grid, refine_residual_grid
+        return None, residual_skip_reason(None, "缺少参考波段或 Color", False)
+    from ms_mosaic.band_refinement import (
+        apply_residual,
+        apply_residual_chain,
+        fit_residual_grid,
+        refine_color_local_residual,
+        refine_residual_grid,
+    )
     from ms_mosaic.rawio import read_native
 
     grid = None
@@ -1220,9 +1372,11 @@ def _shot_residual(paths: dict, ref: str, primary: str, H: np.ndarray, size: tup
         if grid is not None:
             warped = apply_residual(warped, grid)
         grid = refine_residual_grid(color, warped, grid, size)
-    except (OSError, ValueError, TypeError):
-        return grid
-    return grid
+        raw = warp_to_color(ref_img.astype(np.float32), H, size, None)[0]
+        grid = refine_color_local_residual(color, raw, grid, size)
+    except (OSError, ValueError, TypeError) as exc:
+        return grid, residual_skip_reason(grid, str(exc), grid is not None)
+    return grid, residual_skip_reason(grid, None, grid is not None)
 
 
 def _shot_cluster_residual(paths: dict, chosen: dict, ref: str, primary: str, G: np.ndarray, residual, size: tuple[int, int]):
@@ -1260,6 +1414,47 @@ def _shot_cluster_residual(paths: dict, chosen: dict, ref: str, primary: str, G:
         return corrections
     except (OSError, ValueError, TypeError, KeyError):
         return None
+
+
+def _shot_source_report(paths, chosen, ref, primary, G, residual, cluster, size):
+    from ms_mosaic.band_refinement import apply_residual_chain
+    from ms_mosaic.rawio import read_native
+
+    def _gray(path: str) -> np.ndarray:
+        arr = np.asarray(read_native(Path(path)))
+        if arr.ndim == 3:
+            arr = arr[..., 0] * 0.299 + arr[..., 1] * 0.587 + arr[..., 2] * 0.114
+        return arr.astype(np.float32)
+
+    try:
+        images = {}
+        if primary in paths:
+            images[primary] = _gray(paths[primary])
+        for band, path in paths.items():
+            if band == primary:
+                continue
+            if band == ref:
+                image = warp_to_color(_gray(path)[None, :, :], G, size, None)[0]
+                if residual is not None:
+                    image = apply_residual_chain(image, residual)
+                images[band] = image
+                continue
+            if band not in chosen:
+                continue
+            H = G @ chosen[band][0]
+            image = warp_to_color(_gray(path)[None, :, :], H / H[2, 2], size, None)[0]
+            steps = []
+            if residual is not None:
+                steps.append(residual)
+            extra = None if not cluster else cluster.get(band)
+            if extra is not None:
+                steps.append(extra)
+            if steps:
+                image = apply_residual_chain(image, steps)
+            images[band] = image
+        return inspect_source_alignment(images, ref, primary)
+    except (OSError, ValueError, TypeError, KeyError):
+        return {}
 
 
 def warp_to_color(arr: np.ndarray, H: np.ndarray, size: tuple[int, int], residual=None) -> np.ndarray:

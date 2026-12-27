@@ -75,13 +75,220 @@ def _ms_share_detail(text: str) -> str:
     return " · ".join(bits)
 
 
+_ALIGN_PROGRESS = re.compile(r"^波段配准：(逐曝光匹配|影像复核|局部残差)\s+(\d+)\s*/\s*(\d+)")
+_ALIGN_OFFSET = re.compile(
+    r"^波段配准：(\S+)\s*→\s*(\S+)\s+(\d+)/(\d+)\s*次曝光直接对上，中位偏移\s*\(([^)]+)\)\s*px"
+)
+_ALIGN_MISS = re.compile(r"^波段配准：(\S+)\s*→\s*(\S+)\s+一次都没对上")
+_QA_PAIR = re.compile(r"^通道对齐\s+(.+?)：.*?中位\s+(\S+)\s*px，P95\s+(\S+)\s*px")
+_MS_POOL = re.compile(r"^正射多光谱（几何共用 .+?）：\s*\d+\s*块，\s*(\d+)\s*进程")
+_TILE_PROGRESS = re.compile(r"(\d+)\s*/\s*(\d+)\s*块")
+_DENSE_POOL = re.compile(r"(\d+)\s*块(?:\s*/\s*\d+\s*段)?\s*[/，,]\s*(\d+)\s*进程")
+_AT_EXTRACT = re.compile(r"已提取\s+(\d+)\s*/\s*(\d+)")
+_AT_MATCH = re.compile(r"已匹配\s+(\d+)\s*/\s*(\d+)")
+_TRI_PROGRESS = re.compile(r"^前方交会(?:：整理观测)?\s+(\d+)\s*/\s*(\d+)")
+_BA_ROUND = re.compile(r"^平差\s+第\s+(\d+)\s*/\s*(\d+)\s*轮")
+_COARSE_TILE = re.compile(r"^粗格网密集匹配\s+(\d+)\s*/\s*(\d+)\s*块")
+_FINE_TILE = re.compile(r"^密集匹配\s+(\d+)\s*/\s*(\d+)\s*块")
+_MS_TILE = re.compile(r"^正射多光谱（.+?）\s+(\d+)\s*/\s*(\d+)\s*块")
+_ALIGN_PROGRESS_STEP = {
+    "逐曝光匹配": "波段匹配",
+    "影像复核": "影像复核",
+    "局部残差": "局部残差",
+}
+
+
+def _join_detail(left: str, right: str) -> str:
+    left = (left or "").strip(" ，,·")
+    right = (right or "").strip(" ，,·")
+    if not left:
+        return right
+    if not right or right in left:
+        return left
+    return f"{left} · {right}"
+
+
+def _set_progress_detail(step: dict, done: int, total: int) -> None:
+    base = re.sub(r"(?: · )?已完成 \d+/\d+", "", step.get("detail") or "").strip(" ·")
+    step["detail"] = _join_detail(base, f"已完成 {done}/{total}")
+
+
+def _clear_progress_detail(step: dict) -> None:
+    step["detail"] = re.sub(r"(?: · )?已完成 \d+/\d+", "", step.get("detail") or "").strip(" ·")
+
+
+def _close_open_steps(steps: list[dict], ts: datetime | None) -> None:
+    """后一步开始时，把还开着的前一步收到这一刻。"""
+    if not isinstance(ts, datetime):
+        return
+    for step in steps:
+        if not step.get("_open"):
+            continue
+        start = step.get("_ts")
+        if step.get("elapsed_s") is None and isinstance(start, datetime) and ts >= start:
+            step["elapsed_s"] = (ts - start).total_seconds()
+        step["_open"] = False
+        step["status"] = "done"
+        step["_ts"] = ts
+        _clear_progress_detail(step)
+
+
+def _find_step(steps: list[dict], name: str) -> dict | None:
+    for step in reversed(steps):
+        if step.get("name") == name:
+            return step
+    return None
+
+
+def _open_named_step(steps: list[dict], name: str, detail: str, ts: datetime | None) -> dict:
+    step = _find_step(steps, name)
+    if step is not None:
+        if step.get("_open") and detail:
+            step["detail"] = _join_detail(step.get("detail") or "", detail)
+        return step
+    opened = _step(name, detail, None, ts)
+    opened["_open"] = True
+    steps.append(opened)
+    return opened
+
+
+def _merge_open_step(prev: dict, step: dict, ts: datetime | None) -> None:
+    procs = re.search(r"\d+\s*个进程", prev.get("detail") or "")
+    if step.get("detail"):
+        prev["detail"] = step["detail"]
+    _clear_progress_detail(prev)
+    if procs and "进程" not in (prev.get("detail") or ""):
+        prev["detail"] = _join_detail(prev.get("detail") or "", procs.group(0))
+    if step.get("elapsed_s") is not None:
+        prev["elapsed_s"] = step["elapsed_s"]
+    elif ts is not None and isinstance(prev.get("_ts"), datetime):
+        prev["elapsed_s"] = max(0.0, (ts - prev["_ts"]).total_seconds())
+    prev["_open"] = False
+    prev["status"] = "done"
+    if ts is not None:
+        prev["_ts"] = ts
+    if prev.get("gpu") or step.get("gpu"):
+        prev["gpu"] = True
+
+
+def _note_live_progress(stage: str, steps: list[dict], msg: str, ts: datetime | None, share: dict | None) -> None:
+    """进度行不单列成一步，但要写进当前正在跑的子节点。"""
+    extract = _AT_EXTRACT.search(msg)
+    if stage == "S2_at" and extract:
+        step = _open_named_step(steps, "特征提取", "", ts)
+        if step.get("_open"):
+            _set_progress_detail(step, int(extract.group(1)), int(extract.group(2)))
+    matched = _AT_MATCH.search(msg)
+    if stage == "S2_at" and matched:
+        step = _open_named_step(steps, "像对匹配", "", ts)
+        if step.get("_open"):
+            _set_progress_detail(step, int(matched.group(1)), int(matched.group(2)))
+    tri = _TRI_PROGRESS.match(msg)
+    if stage == "S2_at" and tri:
+        step = _open_named_step(steps, "前方交会", "", ts)
+        if step.get("_open"):
+            _set_progress_detail(step, int(tri.group(1)), int(tri.group(2)))
+    rounds = _BA_ROUND.match(msg)
+    if stage == "S2_at" and rounds:
+        current = next((step for step in reversed(steps) if str(step.get("name") or "").startswith("平差阶段") and step.get("_open")), None)
+        if current is None:
+            current = _find_step(steps, "平差")
+        if current is not None and current.get("_open"):
+            _set_progress_detail(current, int(rounds.group(1)), int(rounds.group(2)))
+    coarse = _COARSE_TILE.match(msg)
+    if stage == "S3_dense" and coarse:
+        step = _open_named_step(steps, "粗格网", "", ts)
+        if step.get("_open"):
+            _set_progress_detail(step, int(coarse.group(1)), int(coarse.group(2)))
+    fine = _FINE_TILE.match(msg)
+    if stage == "S3_dense" and fine:
+        step = _open_named_step(steps, "细格网", "", ts)
+        if step.get("_open"):
+            _set_progress_detail(step, int(fine.group(1)), int(fine.group(2)))
+    tile = _MS_TILE.match(msg)
+    if stage == "S5_ortho" and tile and share is not None and not share.get("closed"):
+        share["progress"] = (int(tile.group(1)), int(tile.group(2)))
+        share["detail"] = _join_detail(
+            re.sub(r"(?: · )?已完成 \d+/\d+", "", share.get("detail") or "").strip(" ·"),
+            f"已完成 {tile.group(1)}/{tile.group(2)}",
+        )
+
+
+def _align_match_detail(text: str) -> str:
+    body = text.removeprefix("波段配准：").strip()
+    shots = re.search(r"(\d+)\s*次曝光", body)
+    procs = re.search(r"(\d+)\s*进程", body)
+    ref = re.search(r"先对\s+([^\s，,]+)", body)
+    bits: list[str] = []
+    if shots:
+        bits.append(f"{shots.group(1)} 次曝光")
+    if ref:
+        bits.append(f"参考 {ref.group(1)}")
+    if "相邻波段" in body:
+        bits.append("相邻波段关系")
+    if "再对 Color" in body or "再对" in body:
+        primary = re.search(r"再对\s+([^\s，,]+)", body)
+        if primary:
+            bits.append(f"再对 {primary.group(1)}")
+    if procs:
+        bits.append(f"{procs.group(1)} 个进程")
+    return " · ".join(bits) if bits else _dot_join(body)
+
+
+def _align_summary_detail(text: str) -> str:
+    body = text.removeprefix("波段配准：").strip()
+    return _dot_join(body.replace("；", "，"))
+
+
+def _update_s5_log(steps: list[dict], msg: str, ts: datetime | None, share: dict | None) -> bool:
+    """进度和分波段结果并进当前这一步，不另起一行。"""
+    progress = _ALIGN_PROGRESS.match(msg)
+    if progress:
+        name = _ALIGN_PROGRESS_STEP[progress.group(1)]
+        step = _find_step(steps, name)
+        if step is not None:
+            _set_progress_detail(step, int(progress.group(2)), int(progress.group(3)))
+        return True
+    offset = _ALIGN_OFFSET.match(msg)
+    if offset:
+        step = _find_step(steps, "波段匹配")
+        if step is not None:
+            _close_open_steps([step], ts)
+            bit = f"{offset.group(1)} {offset.group(3)}/{offset.group(4)}"
+            step["detail"] = _join_detail(step.get("detail") or "", bit)
+        return True
+    missed = _ALIGN_MISS.match(msg)
+    if missed:
+        step = _find_step(steps, "波段匹配")
+        if step is not None:
+            _close_open_steps([step], ts)
+            step["detail"] = _join_detail(step.get("detail") or "", f"{missed.group(1)} 未对上")
+        return True
+    pair = _QA_PAIR.match(msg)
+    if pair:
+        step = _find_step(steps, "通道对齐")
+        if step is not None:
+            step["detail"] = _join_detail(step.get("detail") or "", f"{pair.group(1)} P95 {pair.group(3)} px")
+        return True
+    pool = _MS_POOL.match(msg)
+    if pool and share is not None:
+        detail = share.get("detail") or ""
+        detail = re.sub(r"\d+\s*个进程", f"{pool.group(1)} 个进程", detail)
+        if "进程" not in detail:
+            detail = _join_detail(detail, f"{pool.group(1)} 个进程")
+        share["detail"] = detail
+        return True
+    return False
+
+
 def _shared_ortho_step(share: dict) -> dict | None:
     """块进度的最后一行是计算结束。没有进度就不能从写出时间里拆出计算。"""
     start = share.get("start")
     end = share.get("end")
     if not isinstance(start, datetime) or not isinstance(end, datetime) or end <= start:
         return None
-    return _step("多光谱正射", share.get("detail") or "", max(0.0, (end - start).total_seconds()), end)
+    detail = re.sub(r"(?: · )?已完成 \d+/\d+", "", share.get("detail") or "").strip(" ·")
+    return _step("多光谱正射", detail, max(0.0, (end - start).total_seconds()), end)
 
 
 def _uses_gpu(text: str) -> bool:
@@ -188,6 +395,8 @@ def _seal_open(steps: list[dict], end: datetime | None, status: str) -> None:
         step["_until"] = end
         if status == "running":
             step["status"] = "running"
+        else:
+            _clear_progress_detail(step)
 
 
 def parse_stage_steps(
@@ -212,6 +421,7 @@ def parse_stage_steps(
     # 含块进度。细格网的开工行早于真正扫完，耗时要收到本阶段最后一条。
     last_seen: dict[str, datetime] = {}
     pending_gpu: str | None = None
+    ba_progress: tuple[int, int] | None = None
     for raw in text.splitlines():
         msg = _message(raw)
         if not msg or "mq publisher" in msg or msg.startswith("RuntimeWarning"):
@@ -225,6 +435,8 @@ def parse_stage_steps(
         started = _START.search(msg)
         if started:
             pending_gpu = None
+            if started.group(1) == "S2_at":
+                ba_progress = None
             current = started.group(1)
             tail = started.group(2).strip()
             if current in buckets and ts is not None:
@@ -254,8 +466,15 @@ def parse_stage_steps(
             continue
         if ts is not None:
             last_seen[current] = ts
+        _note_live_progress(current, buckets[current], msg, ts, share)
+        rounds = _BA_ROUND.match(msg)
+        if current == "S2_at" and rounds:
+            ba_progress = (int(rounds.group(1)), int(rounds.group(2)))
         if current == "S5_ortho" and msg.startswith("多光谱正射几何共用"):
+            _close_open_steps(buckets[current], ts)
             share = {"start": ts, "end": ts, "detail": _ms_share_detail(msg), "closed": False}
+            continue
+        if current == "S5_ortho" and _update_s5_log(buckets[current], msg, ts, share):
             continue
         if current == "S5_ortho" and msg.startswith("多光谱正射计算完成"):
             # 耗时取日志起止。自报的 perf_counter 在虚拟机里会比墙上时间短一截，不能拿来入账。
@@ -271,11 +490,17 @@ def parse_stage_steps(
             if elapsed is None:
                 elapsed = _explicit_seconds(msg)
             detail = share.get("detail") if share else ""
+            detail = re.sub(r"(?: · )?已完成 \d+/\d+", "", detail or "").strip(" ·")
             buckets[current].append(_step("多光谱正射", detail or "", elapsed, ts))
             continue
         if _PROGRESS.search(msg):
             if current == "S5_ortho" and share is not None and not share["closed"] and ts is not None:
                 share["end"] = ts
+            tile = _TILE_PROGRESS.search(msg)
+            if current == "S5_ortho" and tile and buckets[current]:
+                last = buckets[current][-1]
+                if last.get("_open") and str(last.get("name") or "").startswith("正射 "):
+                    _set_progress_detail(last, int(tile.group(1)), int(tile.group(2)))
             continue
         gpu_target = _gpu_step_name(current, msg)
         step = _classify(current, msg, ts, ortho_open)
@@ -289,7 +514,7 @@ def parse_stage_steps(
             parallel = _AT_PARALLEL.search(msg)
             if parallel:
                 at_workers = int(parallel.group(1))
-            pool = _POOL.search(msg)
+            pool = _DENSE_POOL.search(msg) or _POOL.search(msg)
             if pool and current == "S3_dense":
                 n_proc = int(pool.group(2))
                 last = buckets[current][-1] if buckets[current] else None
@@ -325,6 +550,37 @@ def parse_stage_steps(
         if pending_gpu and _gpu_hit(step["name"], pending_gpu):
             step["gpu"] = True
             pending_gpu = None
+        open_same = _find_step(buckets[current], step["name"])
+        if (
+            open_same is not None
+            and open_same.get("_open")
+            and step.get("_open")
+            and step["name"] not in {"细格网"}
+        ):
+            if step.get("detail"):
+                open_same["detail"] = _join_detail(open_same.get("detail") or "", step["detail"])
+            if step.get("gpu"):
+                open_same["gpu"] = True
+            continue
+        if (
+            open_same is not None
+            and open_same.get("_open")
+            and not step.get("_open")
+            and step["name"] not in {"细格网"}
+        ):
+            if step["name"].startswith("正射 ") and step.get("detail"):
+                step["detail"] = _join_detail(open_same.get("detail") or "", step["detail"])
+            _merge_open_step(open_same, step, ts)
+            if current == "S5_ortho":
+                _close_open_steps([other for other in buckets[current] if other is not open_same], ts)
+            continue
+        if current == "S2_at" and step["name"] not in {"特征提取", "像对匹配", "平差"} and not str(step["name"]).startswith("平差阶段"):
+            _close_open_steps(
+                [other for other in buckets[current] if other.get("name") in {"特征提取", "像对匹配", "前方交会"}],
+                ts,
+            )
+        if current == "S5_ortho":
+            _close_open_steps(buckets[current], ts)
         if (
             buckets[current]
             and buckets[current][-1]["name"] == step["name"]
@@ -348,8 +604,9 @@ def parse_stage_steps(
     if share is not None and not share["closed"]:
         if running and alive and current_stage == "S5_ortho" and share.get("start") is not None:
             elapsed = None if now is None else max(0.0, (now - share["start"]).total_seconds())
+            detail = share.get("detail") or ""
             buckets["S5_ortho"].append(
-                _step("多光谱正射", share.get("detail") or "", elapsed, now, status="running")
+                _step("多光谱正射", detail, elapsed, now, status="running")
             )
         else:
             shared = _shared_ortho_step(share)
@@ -369,15 +626,20 @@ def parse_stage_steps(
                 elapsed = None
                 if now is not None and last_ts is not None:
                     elapsed = max(0.0, (now - last_ts).total_seconds())
-                steps.append(
-                    {
-                        "name": nxt,
-                        "detail": "",
-                        "elapsed_s": elapsed,
-                        "status": "running",
-                        "started_at": last_ts.isoformat() if last_ts is not None else None,
-                    }
-                )
+                appended = {
+                    "name": nxt,
+                    "detail": "",
+                    "elapsed_s": elapsed,
+                    "status": "running",
+                    "started_at": last_ts.isoformat() if last_ts is not None else None,
+                }
+                if stage == "S2_at" and nxt == "平差" and ba_progress is not None:
+                    _set_progress_detail(appended, ba_progress[0], ba_progress[1])
+                steps.append(appended)
+        elif running and alive and stage == "S2_at" and stage == current_stage and ba_progress is not None:
+            current_ba = next((step for step in reversed(steps) if step.get("status") == "running" and (step.get("name") == "平差" or str(step.get("name") or "").startswith("平差阶段"))), None)
+            if current_ba is not None:
+                _set_progress_detail(current_ba, ba_progress[0], ba_progress[1])
     return buckets
 
 
@@ -403,12 +665,26 @@ def _classify(stage: str, msg: str, ts: datetime | None, ortho_open: dict[str, d
             return _step("影像筛选", _screen_detail(body), elapsed, ts)
         if body.startswith("候选像对"):
             return _step("候选像对", _pair_detail(body), elapsed, ts)
+        if body.startswith("特征提取："):
+            opened = _step("特征提取", body.removeprefix("特征提取").strip(" ：:"), None, ts)
+            opened["_open"] = True
+            return opened
         if body.startswith("特征提取"):
             return _step("特征提取", body.removeprefix("特征提取").strip(), elapsed, ts)
+        if body.startswith("匹配："):
+            opened = _step("像对匹配", body.removeprefix("匹配").strip(" ：:"), None, ts)
+            opened["_open"] = True
+            return opened
         if body.startswith("匹配"):
             return _step("像对匹配", body.removeprefix("匹配").strip(), elapsed, ts)
+        if body.startswith("连接点已释放"):
+            return None
         if body.startswith("连接点"):
             return _step("连接点", _dot_join(body.removeprefix("连接点")), elapsed, ts)
+        if body.startswith("前方交会："):
+            opened = _step("前方交会", body.removeprefix("前方交会").strip(" ：:"), None, ts)
+            opened["_open"] = True
+            return opened
         if body.startswith("交会"):
             return _step("前方交会", _dot_join(body.removeprefix("交会")), elapsed, ts)
         stage_no = re.match(r"阶段(\d+)\s*(.*)", body)
@@ -429,6 +705,10 @@ def _classify(stage: str, msg: str, ts: datetime | None, ortho_open: dict[str, d
             return _step("分辨率", _gsd_detail(body), elapsed, ts)
         if body.startswith("高程搜索半宽"):
             return _step("高程搜索", body.removeprefix("高程搜索半宽").strip(), elapsed, ts)
+        if body.startswith("粗格网搜索") or (body.startswith("粗格网密集匹配：") and "块" not in body):
+            opened = _step("粗格网", body.split("：", 1)[-1].strip() if "：" in body else body.removeprefix("粗格网搜索").strip(), None, ts)
+            opened["_open"] = True
+            return opened
         if body.startswith("粗格网解出"):
             return _step("粗格网", _dot_join(body.removeprefix("粗格网")), elapsed, ts)
         if body.startswith("密集匹配：") and "块" not in body:
@@ -440,10 +720,46 @@ def _classify(stage: str, msg: str, ts: datetime | None, ortho_open: dict[str, d
             return _step("复用 DSM", body, elapsed, ts)
         return None
     if stage == "S5_ortho":
+        if body.startswith("波段配准沿用缓存"):
+            detail = body.removeprefix("波段配准沿用缓存").strip(" （）")
+            return _step("波段匹配", _dot_join(detail) or "沿用缓存", elapsed, ts)
+        if (
+            body.startswith("波段配准：")
+            and "次曝光" in body
+            and "→" not in body
+            and "开始逐曝光局部残差" not in body
+            and "直接对上" not in body
+        ):
+            opened = _step("波段匹配", _align_match_detail(body), None, ts)
+            opened["_open"] = True
+            return opened
+        if body.startswith("波段配准：") and "进入影像复核" in body:
+            count = re.search(r"(\d+)\s*张", body)
+            detail = f"{count.group(1)} 张偏离中位关系" if count else _dot_join(body.removeprefix("波段配准："))
+            opened = _step("影像复核", detail, None, ts)
+            opened["_open"] = True
+            return opened
+        if body.startswith("波段配准：") and "开始逐曝光局部残差" in body:
+            shots = re.search(r"(\d+)\s*次曝光", body)
+            procs = re.search(r"(\d+)\s*进程", body)
+            bits = []
+            if shots:
+                bits.append(f"{shots.group(1)} 次曝光")
+            if procs:
+                bits.append(f"{procs.group(1)} 个进程")
+            opened = _step("局部残差", " · ".join(bits), None, ts)
+            opened["_open"] = True
+            return opened
+        if body.startswith("波段配准：") and "局部残差采用" in body:
+            return _step("波段配准", _align_summary_detail(body), elapsed, ts)
+        if body.startswith("波段配准：") and "没有一次曝光能对上" in body:
+            return _step("波段配准", _dot_join(body.removeprefix("波段配准：")), elapsed, ts)
         opened = re.search(r"\(([^)]+)\)\s+(\d+)\s*张", body) if body.startswith("===") else None
         if opened and ts is not None:
             ortho_open[opened.group(1)] = ts
-            return None
+            step = _step(f"正射 {opened.group(1)}", f"{opened.group(2)} 张", None, ts)
+            step["_open"] = True
+            return step
         wrote = re.match(r"已写出\s+\S+（(.+?)\s*完成）", body)
         if wrote:
             band = wrote.group(1)
@@ -453,6 +769,19 @@ def _classify(stage: str, msg: str, ts: datetime | None, ortho_open: dict[str, d
             return _step(f"正射 {band}", detail, elapsed, ts)
         if body.startswith("多光谱正射并发"):
             return _step("多光谱并发", body.removeprefix("多光谱正射并发").strip(), elapsed, ts)
+        if body.startswith("通道对齐检查未完成"):
+            return _step("通道对齐", body.removeprefix("通道对齐检查未完成").strip(" ：:"), elapsed, ts)
+        if body.startswith("通道对齐检查：开始"):
+            opened = _step("通道对齐", body.removeprefix("通道对齐检查：").strip(), None, ts)
+            opened["_open"] = True
+            return opened
+        if body.startswith("通道对齐检查："):
+            status = body.removeprefix("通道对齐检查：").split("，", 1)[0].strip()
+            failed = re.search(r"未通过项\s+(.+?)，详见", body)
+            bits = [status] if status else []
+            if failed:
+                bits.append(f"未通过 {failed.group(1)}")
+            return _step("通道对齐", " · ".join(bits), elapsed, ts)
         return None
     if stage == "S6_report":
         if "比对" in body or "报告" in body:
@@ -524,6 +853,7 @@ def _next_name(name: str) -> str | None:
         "分辨率": "高程搜索",
         "高程搜索": "粗格网",
         "粗格网": "细格网",
+        "正射 Color": "通道对齐",
     }
     if name in order:
         return order[name]
