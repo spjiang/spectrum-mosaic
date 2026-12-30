@@ -17,7 +17,12 @@ WINDOW = 384
 SMALL_WINDOW = 128
 MIN_RESPONSE = 0.25
 MIN_MEASURABLE_RATIO = 0.35
-MIN_VALID = 0.8
+# 重叠有效像元过半即可测量。边缘窗口不再因为不足 80% 被直接跳过。
+MIN_VALID = 0.5
+SATURATED_DN = 65534.0
+# 未饱和像元低于 0.40 时，窗口不能再作为对齐证据。
+# 桥面近红外实测未饱和约 0.42～0.47，饱和区按邻域结构填回后仍能确认真实错位。
+MIN_UNSATURATED = 0.40
 MIN_NCC_SCORE = 0.45
 REVIEW_SHIFT = 1.0
 # Color 与多光谱窗口的相位响应可能低于 0.25，但互相关和特征点仍能给出可靠位移。
@@ -119,6 +124,95 @@ def _valid_fraction(image: np.ndarray) -> float:
     return float(np.mean(np.isfinite(image) & (image > 0)))
 
 
+def unsaturated_pair_fraction(a: np.ndarray, b: np.ndarray) -> float:
+    left = np.asarray(a, np.float32)
+    right = np.asarray(b, np.float32)
+    sat = (left >= SATURATED_DN) | (right >= SATURATED_DN)
+    keep = np.isfinite(left) & np.isfinite(right) & (left > 0) & (right > 0) & ~sat
+    return float(np.mean(keep))
+
+
+def mask_saturated_pair(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """饱和像元不能作为通道对齐证据。
+
+    平坦中值会把相位相关拉向零位移，桥面栏杆上的真实错位因此进不了残差。
+    用邻域结构填回饱和区，未饱和像元保持原值。
+    """
+    import cv2
+
+    left = np.asarray(a, np.float32)
+    right = np.asarray(b, np.float32)
+    sat = (left >= SATURATED_DN) | (right >= SATURATED_DN)
+    if not np.any(sat):
+        return left, right
+    left = np.array(left, copy=True)
+    right = np.array(right, copy=True)
+    if bool(np.all(sat)):
+        left[sat] = 0.0
+        right[sat] = 0.0
+        return left, right
+    mask = sat.astype(np.uint8) * 255
+
+    def fill(image: np.ndarray) -> np.ndarray:
+        scaled = np.clip(np.nan_to_num(image, nan=0.0) / 256.0, 0, 255).astype(np.uint8)
+        filled = cv2.inpaint(scaled, mask, 5, cv2.INPAINT_NS).astype(np.float32) * 256.0
+        filled[~sat] = image[~sat]
+        return filled
+
+    return fill(left), fill(right)
+
+
+def overlap_valid_fraction(a: np.ndarray, b: np.ndarray) -> float:
+    left = np.asarray(a, np.float32)
+    right = np.asarray(b, np.float32)
+    keep = np.isfinite(left) & np.isfinite(right) & (left > 0) & (right > 0)
+    return float(np.mean(keep))
+
+
+def fill_invalid_pair(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """无效像元不能留下对齐假边。用两侧共同有效像元的中值替换。"""
+    left = np.array(a, np.float32, copy=True)
+    right = np.array(b, np.float32, copy=True)
+    keep = np.isfinite(left) & np.isfinite(right) & (left > 0) & (right > 0)
+    if not np.any(keep) or bool(np.all(keep)):
+        return left, right
+    left[~keep] = float(np.median(left[keep]))
+    right[~keep] = float(np.median(right[keep]))
+    return left, right
+
+
+def crop_overlap_valid(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """只保留两侧共同有效的外接矩形，避免无效边在零位移上形成假对齐。"""
+    left = np.asarray(a, np.float32)
+    right = np.asarray(b, np.float32)
+    keep = np.isfinite(left) & np.isfinite(right) & (left > 0) & (right > 0)
+    rows = np.any(keep, axis=1)
+    cols = np.any(keep, axis=0)
+    if not np.any(rows) or not np.any(cols):
+        return None
+    r0, r1 = int(np.argmax(rows)), int(len(rows) - np.argmax(rows[::-1]))
+    c0, c1 = int(np.argmax(cols)), int(len(cols) - np.argmax(cols[::-1]))
+    if r1 - r0 < 64 or c1 - c0 < 64:
+        return None
+    return left[r0:r1, c0:c1], right[r0:r1, c0:c1]
+
+
+def prepare_alignment_pair(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """重叠有效且未饱和像元过半时，返回可用于对齐测量的窗口。"""
+    if overlap_valid_fraction(a, b) < MIN_VALID:
+        return None
+    if unsaturated_pair_fraction(a, b) < MIN_UNSATURATED:
+        return None
+    cropped = crop_overlap_valid(a, b)
+    if cropped is None:
+        return None
+    left, right = mask_saturated_pair(*cropped)
+    left, right = fill_invalid_pair(left, right)
+    if not _structure_ok(left) or not _structure_ok(right):
+        return None
+    return left, right
+
+
 def _structure_ok(image: np.ndarray) -> bool:
     """过曝或纹理过弱的窗口不能作为错位证据。"""
     valid = image[np.isfinite(image) & (image > 0)]
@@ -194,6 +288,81 @@ def _ncc_shift(a: np.ndarray, b: np.ndarray, radius: int = 12) -> tuple[float, f
     dx = float(loc[0] - margin)
     dy = float(loc[1] - margin)
     return float(np.hypot(dx, dy)), float(score), dx, dy
+
+
+def _signed_peak(a: np.ndarray, b: np.ndarray, dx: float, dy: float) -> tuple[float, float, float]:
+    """带符号灰度相关中绝对值最大的峰：返回 (分数, dx, dy)。
+
+    梯度幅值不区分明暗方向。水面植被在可见光偏暗、近红外偏亮时，梯度仍会给出几像素的峰，
+    但两者看到的并不是同一条边。带符号相关能把这种反差翻转和真实错位分开。
+    """
+    import cv2
+
+    def _detail(image: np.ndarray) -> np.ndarray:
+        image = np.asarray(image, np.float32)
+        valid = np.isfinite(image) & (image > 0)
+        fill = float(np.median(image[valid])) if valid.any() else 0.0
+        image = np.log1p(np.where(valid, image, fill))
+        return image - cv2.GaussianBlur(image, (0, 0), 8)
+
+    margin = int(min(32, np.ceil(max(abs(dx), abs(dy)))) + 8)
+    left, right = _detail(a), _detail(b)
+    if min(left.shape) <= 2 * margin + 8:
+        return 0.0, 0.0, 0.0
+    template = left[margin:-margin, margin:-margin]
+    if float(template.std()) < 1e-6:
+        return 0.0, 0.0, 0.0
+    scores = cv2.matchTemplate(right, template, cv2.TM_CCOEFF_NORMED)
+    row, col = np.unravel_index(int(np.argmax(np.abs(scores))), scores.shape)
+    return float(scores[row, col]), float(col - margin), float(row - margin)
+
+
+def is_shift_supported(a: np.ndarray, b: np.ndarray, dx: float, dy: float) -> bool:
+    """位移能否作为搬动像元的依据：带符号相关必须为正，且峰位与该位移一致。"""
+    score, px, py = _signed_peak(a, b, dx, dy)
+    return score > 0 and abs(px - dx) <= 1.5 and abs(py - dy) <= 1.5
+
+
+def _signed_detail(image: np.ndarray) -> np.ndarray:
+    import cv2
+
+    image = np.asarray(image, np.float32)
+    valid = np.isfinite(image) & (image > 0)
+    fill = float(np.median(image[valid])) if valid.any() else 0.0
+    image = np.log1p(np.where(valid, image, fill))
+    return image - cv2.GaussianBlur(image, (0, 0), 8)
+
+
+def signed_correlation_at(a: np.ndarray, b: np.ndarray, dx: float, dy: float) -> float | None:
+    """带符号相关在指定位移处的分数。"""
+    import cv2
+
+    left, right = _signed_detail(a), _signed_detail(b)
+    height, width = left.shape
+    matrix = np.float32([[1, 0, -float(dx)], [0, 1, -float(dy)]])
+    moved = cv2.warpAffine(right, matrix, (width, height), flags=cv2.INTER_LINEAR, borderValue=0)
+    mask = cv2.warpAffine(
+        np.ones((height, width), np.uint8), matrix, (width, height), flags=cv2.INTER_NEAREST, borderValue=0
+    ).astype(bool)
+    if int(mask.sum()) < 64:
+        return None
+    sample_a = left[mask]
+    sample_b = moved[mask]
+    if float(sample_a.std()) < 1e-6 or float(sample_b.std()) < 1e-6:
+        return None
+    return float(np.corrcoef(sample_a, sample_b)[0, 1])
+
+
+def shift_improves_signed_alignment(a: np.ndarray, b: np.ndarray, dx: float, dy: float) -> bool:
+    """正向带符号相关时，声称的错位必须比零位移更吻合。反差翻转仍按原确认规则计数。"""
+    peak, _px, _py = _signed_peak(a, b, dx, dy)
+    if peak <= 0:
+        return True
+    at_zero = signed_correlation_at(a, b, 0.0, 0.0)
+    at_shift = signed_correlation_at(a, b, dx, dy)
+    if at_zero is None or at_shift is None:
+        return True
+    return float(at_shift) > float(at_zero)
 
 
 def is_confirmed_shift(item: dict) -> bool:
@@ -297,49 +466,55 @@ def _compare_pair(src, dst, size: int | None = None) -> dict:
         size = WINDOW if min(dst.height, dst.width) >= WINDOW else min(dst.height, dst.width)
     if size < 64:
         size = min(dst.height, dst.width)
-    for x, y in _window_origins(dst.height, dst.width, size):
+    step = 32 if size == SMALL_WINDOW else None
+    for x, y in _window_origins(dst.height, dst.width, size, step):
         a = _read_window(src, x, y, size)
         b = _read_window(dst, x, y, size)
-        if _valid_fraction(a) < MIN_VALID or _valid_fraction(b) < MIN_VALID:
+        prepared = prepare_alignment_pair(a, b)
+        if prepared is None:
             insufficient += 1
             continue
-        if not _structure_ok(a) or not _structure_ok(b):
-            insufficient += 1
-            continue
+        a, b = prepared
         dx, dy, response = _phase_shift(a, b)
         shift = float(np.hypot(dx, dy))
-        if response < MIN_RESPONSE:
+        low = response < MIN_RESPONSE
+        if low:
             low_response += 1
+            if response < LOW_RESPONSE_FLOOR:
+                continue
+        else:
+            shifts.append(shift)
+            if shift <= REVIEW_SHIFT:
+                continue
+        ncc_shift, ncc_score, ncc_dx, ncc_dy = _ncc_shift(a, b, radius=32)
+        if low and ncc_score < 0.30:
             continue
-        shifts.append(shift)
-        if shift > REVIEW_SHIFT:
-            ncc_shift, ncc_score, ncc_dx, ncc_dy = _ncc_shift(a, b, radius=32)
-            item = {
-                "col": x,
-                "row": y,
-                "phase_shift_px": round(shift, 3),
-                "phase_dx": round(dx, 3),
-                "phase_dy": round(dy, 3),
-                "phase_response": round(response, 3),
-                "ncc_shift_px": round(ncc_shift, 3),
-                "ncc_dx": round(ncc_dx, 3),
-                "ncc_dy": round(ncc_dy, 3),
-                "ncc_score": round(ncc_score, 3),
-            }
-            direction_ok = abs(ncc_dx - dx) <= 1.5 and abs(ncc_dy - dy) <= 1.5
-            feature_shift, feature_n = _feature_shift(a, b)
-            item["feature_shift_px"] = None if feature_shift is None else round(feature_shift, 3)
-            item["feature_matches"] = feature_n
-            if ncc_shift > CONFIRMED_FAIL_PX:
-                feature_ok = feature_shift is not None and feature_shift > CONFIRMED_FAIL_PX
-            else:
-                feature_ok = feature_shift is None or feature_shift > REVIEW_SHIFT
-            if is_confirmed_shift(item):
-                item["confirmed"] = True
-                confirmed.append(item)
-            else:
-                item["confirmed"] = False
-            anomalies.append(item)
+        item = {
+            "col": x,
+            "row": y,
+            "phase_shift_px": round(shift, 3),
+            "phase_dx": round(dx, 3),
+            "phase_dy": round(dy, 3),
+            "phase_response": round(response, 3),
+            "ncc_shift_px": round(ncc_shift, 3),
+            "ncc_dx": round(ncc_dx, 3),
+            "ncc_dy": round(ncc_dy, 3),
+            "ncc_score": round(ncc_score, 3),
+        }
+        feature_shift, feature_n = _feature_shift(a, b)
+        item["feature_shift_px"] = None if feature_shift is None else round(feature_shift, 3)
+        item["feature_matches"] = feature_n
+        if is_confirmed_shift(item) and shift_improves_signed_alignment(a, b, ncc_dx, ncc_dy):
+            item["confirmed"] = True
+            # 只做标注，便于人工区分反差翻转与真实错位；不改变确认数量和结论。
+            signed, signed_dx, signed_dy = _signed_peak(a, b, ncc_dx, ncc_dy)
+            item["signed_ncc"] = round(signed, 3)
+            item["signed_dx"] = signed_dx
+            item["signed_dy"] = signed_dy
+            confirmed.append(item)
+        else:
+            item["confirmed"] = False
+        anomalies.append(item)
     stats = _summary(shifts)
     stats.update(
         {
@@ -348,6 +523,9 @@ def _compare_pair(src, dst, size: int | None = None) -> dict:
             "review_windows": anomalies,
             "confirmed_over_1px": len(confirmed),
             "confirmed_over_2px": sum(1 for item in confirmed if item["ncc_shift_px"] > CONFIRMED_FAIL_PX),
+            "confirmed_contrast_reversed": sum(
+                1 for item in confirmed if item["ncc_shift_px"] > CONFIRMED_FAIL_PX and item["signed_ncc"] < 0
+            ),
             "window_px": size,
         }
     )
@@ -563,11 +741,11 @@ def check_channel_alignment(files: dict[str, str | Path], output_path: Path | No
     for name, stats in compared.items():
         stats["included_in_status"] = True
         measurable += int(stats.get("count") or 0)
-        if stats.get("count", 0) <= 0:
-            failed.append(f"{name} 没有可测窗口")
-            continue
         if stats["confirmed_over_2px"] > 0:
             failed.append(name)
+            continue
+        if stats.get("count", 0) <= 0:
+            failed.append(f"{name} 没有可测窗口")
             continue
         median_lim, p95_lim, p99_lim = _limits(name)
         over_target = False
@@ -617,7 +795,12 @@ def check_channel_alignment(files: dict[str, str | Path], output_path: Path | No
     if not compared:
         report["status"] = "insufficient_evidence"
         report["reason"] = "没有执行任何有效波段比较"
-    elif measurable <= 0:
+    elif measurable <= 0 and not any(
+        int(stats.get("confirmed_over_2px") or 0) > 0 for stats in compared.values()
+    ) and not any(
+        int(stats.get("confirmed_over_2px") or 0) > 0
+        for stats in (report.get("small_comparisons") or {}).values()
+    ):
         report["status"] = "insufficient_evidence"
         report["reason"] = "有效检测窗口数量为 0"
     elif failed:

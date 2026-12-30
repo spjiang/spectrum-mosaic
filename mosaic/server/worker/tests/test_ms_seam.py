@@ -207,3 +207,74 @@ def test_shared_source_avoids_shot_invalid_on_another_band():
         ]
     )
     assert np.isfinite(fallback[0][3].scores).all()
+
+
+def test_shared_source_avoids_shot_missing_from_another_band():
+    """某波段根本没有这次曝光时，参考波段也不能选它，否则该波段只能单独换源。"""
+    ref_pixels = np.full((2, 1, 2, 2), 80.0, np.float32)
+    ref_scores = np.stack([np.full((2, 2), 5.0), np.full((2, 2), 1.0)]).astype(np.float32)
+    prepared = [
+        ("550nm", {"shot_of": {10: 1, 11: 2}}, [], _stack([10, 11], ref_pixels, ref_scores)),
+        ("850nm", {"shot_of": {21: 2}}, [], _stack([21], ref_pixels[1:], ref_scores[1:])),
+    ]
+    masked = mask_shared_saturation(prepared)
+    assert optimal_labels(masked[0][3]).tolist() == [[1, 1], [1, 1]]
+    # 没有其他共同曝光时保留原选择，不能出洞。
+    only = [prepared[0], ("850nm", {"shot_of": {23: 3}}, [], _stack([23], ref_pixels[1:], ref_scores[1:]))]
+    assert np.isfinite(mask_shared_saturation(only)[0][3].scores).all()
+
+
+def test_seam_follows_the_band_where_exposures_differ():
+    """550nm 看不出差异、近红外明显不同的地方不能下刀，否则合成图会出现整块伪彩。"""
+    from ms_mosaic.compose import _shared_seam_companions
+
+    h, w = 32, 64
+    scores = np.stack([np.linspace(1.0, 0.0, w), np.linspace(0.0, 1.0, w)]).astype(np.float32)
+    scores = np.repeat(scores[:, None, :], h, axis=1)
+    ref = _stack([10, 11], np.full((2, 1, h, w), 3000.0, np.float32), scores)
+    nir_pixels = np.full((2, 1, h, w), 2000.0, np.float32)
+    nir_pixels[1] += 600.0
+    nir_pixels[1, 0, :, 44:48] = 2000.0
+    # 视角顺序与参考波段不同，必须按曝光号对齐。
+    nir = _stack([21, 20], nir_pixels[::-1].copy(), scores[::-1].copy())
+    prepared = [
+        ("550nm", {"shot_of": {10: 1, 11: 2}}, [], ref),
+        ("850nm", {"shot_of": {20: 1, 21: 2}}, [], nir),
+    ]
+
+    def cut(labels):
+        return [int(np.flatnonzero(np.diff(row))[0]) for row in labels]
+
+    assert all(28 <= c <= 35 for c in cut(optimal_labels(ref)))
+    joint = optimal_labels(ref, companions=_shared_seam_companions(prepared, 0))
+    assert all(43 <= c <= 47 for c in cut(joint))
+
+
+def test_seam_without_companions_is_unchanged():
+    ref = _overlap_stack([10, 11])
+    assert np.array_equal(optimal_labels(ref), optimal_labels(ref, companions=[]))
+    same = [ref.pixels[:, 0]]
+    assert np.array_equal(optimal_labels(ref), optimal_labels(ref, companions=same))
+
+
+def test_shared_source_avoids_moving_target_when_another_exposure_covers():
+    """源片上各波段确认不一致的位置（行驶车辆）改用别的曝光；没有别的曝光时保留，不出洞。"""
+    from ms_mosaic.compose import _avoid_masks
+
+    pixels = np.full((2, 1, 2, 2), 80.0, np.float32)
+    scores = np.stack([np.full((2, 2), 5.0), np.full((2, 2), 1.0)]).astype(np.float32)
+    prepared = [
+        ("550nm", {"shot_of": {10: 1, 11: 2}}, [], _stack([10, 11], pixels, scores)),
+        ("850nm", {"shot_of": {20: 1, 21: 2}}, [], _stack([20, 21], pixels, scores)),
+    ]
+    # 曝光 1 的 4 个格网投到源片 x=10、200、10、200；(0,0)-(128,128) 被标为不一致。
+    u = np.array([10.0, 200.0, 10.0, 200.0])
+    v = np.array([10.0, 10.0, 20.0, 20.0])
+    geom = {(1, 640, 480, b""): (u, v, np.arange(4), np.ones(4)), (2, 640, 480, b""): None}
+    avoid = _avoid_masks(geom, {1: [(0, 0, 128, 128)], 3: [(0, 0, 9, 9)]}, (2, 2))
+    assert avoid[1].tolist() == [[True, False], [True, False]]
+    assert set(avoid) == {1}
+    masked = mask_shared_saturation(prepared, avoid)
+    assert optimal_labels(masked[0][3]).tolist() == [[1, 0], [1, 0]]
+    single = [(b, s, e, _stack(st.views[:1], st.pixels[:1], st.scores[:1])) for b, s, e, st in prepared]
+    assert np.isfinite(mask_shared_saturation(single, avoid)[0][3].scores).all()

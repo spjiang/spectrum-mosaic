@@ -114,12 +114,17 @@ class SeamCost:
     """按需取值的接缝代价，seam[l1, l2, r, c] 与 seam_cost_volume 逐位相同。
 
     整卷是 n²·h·w 个 float64：12 视角 480² 块连中间量约 1 GB，而 α 扩张只读相邻格对上的值。
+
+    companions 是共用同一条拼接线的其他波段，每项 (n, h, w)，视角顺序与 stack 相同。
+    代价取各波段中最显眼的一个：参考波段看不出接缝、别的波段很明显的地方也不能下刀。
     """
 
-    def __init__(self, stack: WarpedStack, cfg: SeamConfig) -> None:
+    def __init__(self, stack: WarpedStack, cfg: SeamConfig, companions=()) -> None:
         self.inten = _view_intensity(stack)
-        gy, gx = np.gradient(np.nan_to_num(self.inten, nan=0.0), axis=(1, 2))
-        self.grad = np.hypot(gx, gy)
+        self.layers = []
+        for inten in (self.inten, *companions):
+            gy, gx = np.gradient(np.nan_to_num(inten, nan=0.0), axis=(1, 2))
+            self.layers.append((inten, np.hypot(gx, gy)))
         self.gw = cfg.gradient_weight
         n = self.inten.shape[0]
         scale = None
@@ -132,9 +137,12 @@ class SeamCost:
         self.fill = 4.0 * max(1.0 if scale is None else scale, 1.0)
 
     def _raw(self, l1, l2, r, c) -> np.ndarray:
-        diff = np.abs(self.inten[l1, r, c] - self.inten[l2, r, c])
-        gdiff = np.abs(self.grad[l1, r, c] - self.grad[l2, r, c])
-        return diff + self.gw * gdiff
+        total = None
+        for inten, grad in self.layers:
+            cost = np.abs(inten[l1, r, c] - inten[l2, r, c]) + self.gw * np.abs(grad[l1, r, c] - grad[l2, r, c])
+            # 参考波段无效仍按无效处理；其他波段在此无数据时不参与比较。
+            total = cost if total is None else np.where(np.isfinite(total), np.fmax(total, cost), total)
+        return total
 
     def __getitem__(self, key) -> np.ndarray:
         cost = self._raw(*key)
@@ -265,8 +273,11 @@ def _expansion_move(
     return new, bool((new != labels).any())
 
 
-def optimal_labels(stack: WarpedStack, cfg: SeamConfig | None = None) -> np.ndarray:
-    """求每个格网的最优来源视角。返回 (h, w) 的标号，-1 表示无任何视角可用。"""
+def optimal_labels(stack: WarpedStack, cfg: SeamConfig | None = None, companions=()) -> np.ndarray:
+    """求每个格网的最优来源视角。返回 (h, w) 的标号，-1 表示无任何视角可用。
+
+    companions 见 SeamCost：沿用这条拼接线的其他波段，一起决定刀口位置。
+    """
     cfg = cfg or SeamConfig()
     n_views = stack.scores.shape[0]
     if n_views == 0:
@@ -277,7 +288,7 @@ def optimal_labels(stack: WarpedStack, cfg: SeamConfig | None = None) -> np.ndar
         return np.where(any_valid, 0, -1).astype(np.int16)
 
     labels = np.argmin(data, axis=0).astype(np.int64)
-    seam = SeamCost(stack, cfg)
+    seam = SeamCost(stack, cfg, companions)
 
     for _ in range(cfg.max_cycles):
         changed = False

@@ -822,6 +822,7 @@ def run_mosaic(
             seam_cfg=seam_cfg,
             seam_edits_by_band={name: _edits_for(name) for name in names},
             warps_by_band={name: ms_warps[name] for name in names if name in ms_warps},
+            unstable=getattr(align, "unstable", None),
         )
         # 这些波段在同一轮块循环里算完。先记下计算耗时，再逐波段写出，
         # 避免界面把整段计算记到第一个写出的波段上。

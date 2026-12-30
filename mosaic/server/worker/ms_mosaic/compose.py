@@ -284,7 +284,7 @@ def _feather_weight(
     return np.clip(dist / float(2 * overlap), 0.0, 1.0).astype(np.float32)
 
 
-def _seam_labels(ctx: dict, window: tuple[int, int, int, int], stack, edits):
+def _seam_labels(ctx: dict, window: tuple[int, int, int, int], stack, edits, companions=()):
     from dataclasses import replace
 
     from ms_mosaic.seam_edit import rasterize_window
@@ -294,7 +294,7 @@ def _seam_labels(ctx: dict, window: tuple[int, int, int, int], stack, edits):
         burned = rasterize_window(ctx["grid"], window, edits)
         if burned is not None:
             cfg = replace(cfg, constraint=burned)
-    return optimal_labels(stack, cfg)
+    return optimal_labels(stack, cfg, companions)
 
 
 def _stack_for_window(ctx: dict, window: tuple[int, int, int, int]):
@@ -658,8 +658,26 @@ def _stack_saturated(stack) -> np.ndarray:
     return np.any(np.isfinite(pixels) & (pixels >= SATURATED_DN), axis=1)
 
 
-def mask_shared_saturation(prepared: list[tuple]) -> list[tuple]:
-    """任一波段饱和或无效的曝光，整组都不再选用。
+def _avoid_masks(geom: dict, boxes_by_shot: dict | None, shape: tuple[int, int]) -> dict[int, np.ndarray]:
+    """把源片上的不一致范围换到当前块：曝光号 → 该避让的格网。geom 是共用几何的缓存。"""
+    out: dict[int, np.ndarray] = {}
+    for key, warp in geom.items():
+        boxes = (boxes_by_shot or {}).get(int(key[0]))
+        if not boxes or warp is None:
+            continue
+        u, v, sel, _score = warp
+        hit = np.zeros(sel.shape, bool)
+        for x0, y0, x1, y1 in boxes:
+            hit |= (u[sel] >= x0) & (u[sel] < x1) & (v[sel] >= y0) & (v[sel] < y1)
+        if hit.any():
+            mask = np.zeros(int(np.prod(shape)), bool)
+            mask[sel[hit]] = True
+            out[int(key[0])] = mask.reshape(shape)
+    return out
+
+
+def mask_shared_saturation(prepared: list[tuple], avoid: dict[int, np.ndarray] | None = None) -> list[tuple]:
+    """任一波段饱和或无效的曝光，整组都不再选用。avoid 给出各曝光另外要避让的格网。
 
     参考波段未饱和时，图割仍可能选中该曝光，跟随波段就会铺上饱和值。
     跟随波段在该像元无效时，沿用参考曝光会改从另一张曝光取跟随波段，
@@ -688,6 +706,16 @@ def mask_shared_saturation(prepared: list[tuple]) -> list[tuple]:
             usable[shot] &= valid[k] & ~sat[k]
     if shape is None or not blocked:
         return prepared
+    for shot, mask in (avoid or {}).items():
+        if shot in blocked:
+            blocked[shot] |= mask
+    # 某波段在本块没有这次曝光，等同于该曝光在该波段整块无效。
+    for shots in shot_maps:
+        if shots is None or shots.size == 0:
+            continue
+        for shot in blocked.keys() - {int(v) for v in shots}:
+            blocked[shot][:] = True
+            usable[shot][:] = False
 
     unsaturated_cover = np.zeros(shape, bool)
     for shot, mask in usable.items():
@@ -732,14 +760,40 @@ def _seam_reference_index(prepared: list[tuple]) -> int | None:
     return usable[len(usable) // 2]
 
 
+def _shared_seam_companions(prepared: list[tuple], ref_i: int) -> list[np.ndarray]:
+    """沿用参考拼接线的其他波段灰度，按曝光号排成参考波段的视角顺序。缺的曝光为 NaN。"""
+    _band, spec, _edits, ref = prepared[ref_i]
+    ref_shots = _shot_vector(list(ref.views), (spec or {}).get("shot_of") or {})
+    if ref_shots is None:
+        return []
+    out = []
+    for i, (_band, spec, _edits, stack) in enumerate(prepared):
+        if i == ref_i or stack.pixels.shape[0] == 0:
+            continue
+        shots = _shot_vector(list(stack.views), (spec or {}).get("shot_of") or {})
+        if shots is None:
+            continue
+        at = {}
+        for k, shot in enumerate(shots):
+            at.setdefault(int(shot), k)
+        layer = np.full((len(ref_shots),) + stack.pixels.shape[-2:], np.nan, np.float32)
+        for k, shot in enumerate(ref_shots):
+            j = at.get(int(shot))
+            if j is not None:
+                layer[k] = stack.pixels[j, 0]
+        out.append(layer)
+    return out
+
+
 def _ms_fn(ctx: dict, window: tuple[int, int, int, int]):
-    """一块上先算几何，再逐波段取样。拼接线只在参考波段上图割一次，其余波段按同一曝光沿用。
+    """一块上先算几何，再逐波段取样。拼接线只图割一次，刀口由全部波段共同决定，其余波段按同一曝光沿用。
 
     人工圈定先作用在参考波段，再按曝光号搬到其余波段。曝光号对不上时也退回本波段图割。
     几何只在真正用到的那一次曝光上计算并复用。
     """
     z = resample_height(ctx["dsm_z"], ctx["dsm_grid"], ctx["grid"], window)
     geom: dict = {}
+    edited = False
     prepared = []
     for band in ctx["band_order"]:
         spec = ctx["bands"][band]
@@ -749,6 +803,7 @@ def _ms_fn(ctx: dict, window: tuple[int, int, int, int]):
             from ms_mosaic.seam_edit import ensure_ids_for
 
             ensure = ensure_ids_for(ctx["grid"], window, edits)
+            edited = edited or bool(ensure)
         stack = orthorectify_tile(
             ctx["grid"],
             window,
@@ -763,14 +818,16 @@ def _ms_fn(ctx: dict, window: tuple[int, int, int, int]):
         )
         prepared.append((band, spec, edits, stack))
 
-    prepared = mask_shared_saturation(prepared)
+    # 人工圈定过来源的块以人工选择为准，不再自动避让。
+    avoid = {} if edited else _avoid_masks(geom, ctx.get("unstable"), (window[2], window[3]))
+    prepared = mask_shared_saturation(prepared, avoid)
     ref_i = _seam_reference_index(prepared)
     ref_labels = None
     ref_views: list[int] = []
     ref_shot: dict = {}
     if ref_i is not None:
         _band, spec, edits, stack = prepared[ref_i]
-        ref_labels = _seam_labels(ctx, window, stack, edits)
+        ref_labels = _seam_labels(ctx, window, stack, edits, _shared_seam_companions(prepared, ref_i))
         ref_views = list(stack.views)
         ref_shot = spec["shot_of"]
 
@@ -805,6 +862,7 @@ def render_ms_bands(
     seam_cfg: SeamConfig | None = None,
     seam_edits_by_band: dict | None = None,
     warps_by_band: dict | None = None,
+    unstable: dict[int, list] | None = None,
 ) -> dict[str, BandRaster]:
     """多光谱一次正射。同一曝光的投影和遮挡只算一次。
 
@@ -812,6 +870,7 @@ def render_ms_bands(
     圈定过来源的波段单独图割。视角上限和立面层数与分波段正射相同。
     bands 的每项是 (波段名, cameras, poses, paths, shot_of)。
     warps_by_band 给出各波段影像到 Color 像方的单应，见 band_align。
+    unstable 给出各曝光源片上波段不一致的范围，有别的曝光可用时避让。
     """
     names = [name for name, *_ in bands]
     if any(name == RGB_BAND for name in names):
@@ -844,6 +903,7 @@ def render_ms_bands(
         "seam_cfg": seam_cfg or SeamConfig(),
         "seam_edits_by_band": seam_edits_by_band or {},
         "cache_per_band": cache_per_band,
+        "unstable": unstable or {},
     }
     rasters = {name: BandRaster(grid, 1, scratch_root=scratch_root) for name in names}
     # 一行的块交齐后再退页。按块退回会把同一整行反复刷盘。

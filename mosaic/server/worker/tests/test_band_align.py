@@ -314,7 +314,11 @@ def test_warp_applies_residual_chain_in_order():
     second = {"dx": np.zeros((6, 6), np.float32), "dy": np.full((6, 6), 3.0, np.float32), "max_shift": 4.0}
     chained = warp_to_color(arr, H, (32, 32), [first, second])
     sequential = apply_residual(apply_residual(arr[0], first), second)
-    np.testing.assert_allclose(chained[0], sequential, equal_nan=True)
+    both = np.isfinite(sequential)
+    np.testing.assert_allclose(chained[0][both], sequential[both])
+    # 直接对照真值：整像元平移后有效区逐像元相等，像幅外全为 nan，边缘不再被每一步多吃掉一圈。
+    np.testing.assert_allclose(chained[0, 3:, 2:], arr[0, :-3, :-2])
+    assert np.isnan(chained[0, :3]).all() and np.isnan(chained[0, :, :2]).all()
     assert float(np.nanmax(chained[0, 19, 12])) > 50.0
 
 
@@ -434,3 +438,61 @@ def test_transfer_band_aligned_uses_color_camera():
     cams_old, _, _ = transfer_band(block, {"Color": cam}, {0: pose}, "550nm")
     assert cams_old[1].key == "550nm"
     assert cams_old[1].f != pytest.approx(cam.f)
+
+
+def test_source_report_lists_windows_that_stay_misaligned():
+    """残差之后仍确认错开的窗口要给出位置，供正射避让；对齐的波段不产生位置。"""
+    import cv2
+
+    from ms_mosaic.band_align import inspect_source_alignment, unstable_boxes
+
+    rng = np.random.default_rng(17)
+    ref = cv2.GaussianBlur(rng.random((640, 640)).astype(np.float32), (0, 0), 1.6)
+    for _ in range(120):
+        x, y = rng.integers(0, 640, size=2)
+        cv2.circle(ref, (int(x), int(y)), int(rng.integers(4, 16)), float(rng.random()), -1)
+    ref = ref * 40000 + 1000
+    moving = ref.copy()
+    moving[256:448, 256:448] = ref[256:448, 236:428]
+    report = inspect_source_alignment({"550nm": ref, "650nm": ref.copy(), "850nm": moving}, "550nm", "Color")
+    assert report["650nm"]["confirmed_windows"] == []
+    assert report["850nm"]["confirmed_windows"]
+    boxes = unstable_boxes(report, (640, 640))
+    inside = np.zeros((640, 640), bool)
+    for x0, y0, x1, y1 in boxes:
+        assert 0 <= x0 < x1 <= 640 and 0 <= y0 < y1 <= 640
+        inside[y0:y1, x0:x1] = True
+    assert inside[300:400, 300:400].all()
+    assert not inside[:96, :96].any()
+    assert unstable_boxes({}, (640, 640)) == []
+
+
+def test_warp_to_color_resamples_once_with_same_geometry_as_stepwise():
+    """单应与各步残差合成一次插值：取样位置与逐步施加一致，细节不因步数增加而变糊。"""
+    import cv2
+
+    from ms_mosaic.band_align import warp_to_color
+    from ms_mosaic.band_refinement import apply_residual_chain
+
+    size = (320, 256)
+    w, h = size
+    H = np.array([[1.002, 0.003, 4.3], [-0.002, 0.999, -3.6], [1e-7, -2e-7, 1.0]])
+    ys, xs = np.mgrid[0:16, 0:20].astype(np.float32)
+    first = {"dx": 1.4 * np.sin(xs / 4), "dy": 0.9 * np.cos(ys / 5), "max_shift": 10.0}
+    second = {"dx": 0.6 * np.cos(ys / 4), "dy": -0.8 * np.sin(xs / 6), "max_shift": 10.0}
+    gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    coords = np.stack([gx, gy])
+    inner = (slice(None), slice(16, -16), slice(16, -16))
+    stepwise = apply_residual_chain(warp_to_color(coords, H, size), [first, second])
+    once = warp_to_color(coords, H, size, [first, second])
+    assert np.abs(once[inner] - stepwise[inner]).max() < 0.02
+
+    noise = cv2.GaussianBlur(np.random.default_rng(3).random((h, w)).astype(np.float32), (0, 0), 0.7)[None] * 1000 + 500
+
+    def _detail(img):
+        return float(cv2.Laplacian(img[0][16:-16, 16:-16], cv2.CV_32F).var())
+
+    sharp = _detail(warp_to_color(noise, H, size, [first, second]))
+    assert sharp > 1.3 * _detail(apply_residual_chain(warp_to_color(noise, H, size), [first, second]))
+    # 像幅之外仍为 nan，不得用边缘像元填充。
+    assert np.isnan(warp_to_color(noise, H, size, [first, second])[0][-1, 0])

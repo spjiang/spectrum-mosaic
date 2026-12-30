@@ -31,6 +31,20 @@ MIN_CORR_CELLS = 6
 CORR_NCC_RADIUS = 48
 MIN_HOLDOUT = 8
 MIN_HOLDOUT_GAIN_PX = 0.15
+# 正式残差的局部应变上限（相邻像元位移差，px/px）。同一次曝光的各镜头只差几厘米，
+# 单应之后的真实剩余位移是平滑的；更陡的位移场会把影像撕开或把一小块贴到旁边。
+MAX_RESIDUAL_STRAIN = 0.08
+STABLE_CELL_PX = 16
+# 亚像素平滑纠正：窗口、步长、可用相关分数、搜索半径，以及与邻窗的最大分歧。
+SUBPIXEL_WINDOW_PX = 128
+SUBPIXEL_STEP_PX = 64
+SUBPIXEL_MIN_SCORE = 0.6
+SUBPIXEL_RADIUS = 6
+SUBPIXEL_AGREE_PX = 0.6
+# 只处理连续偏移达到该值的区域；更小的差异已在测量噪声内，搬动它会让独立指标变差。
+SUBPIXEL_REGION_PX = 0.6
+SUBPIXEL_MAX_LOSS_PX = 0.02
+SUBPIXEL_MIN_GAIN = 0.15  # 留出窗口的中位数或 P95 至少下降的比例
 
 
 def fit_residual_grid(
@@ -216,6 +230,125 @@ def compose_residual_chain(steps) -> dict | None:
     return merged
 
 
+def trace_residual(residual, size: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """按施加顺序追踪残差链，返回逐像元总位移：目标像方 p 处的内容取自 p - 位移。"""
+    import cv2
+
+    w, h = size
+    grid_x, grid_y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
+    total_x = np.zeros((h, w), np.float32)
+    total_y = np.zeros((h, w), np.float32)
+    for grid in _iter_residual_steps(residual):
+        dx = cv2.resize(np.asarray(grid["dx"], np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+        dy = cv2.resize(np.asarray(grid["dy"], np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+        dx, dy = _cap_shift(dx, dy, float(grid.get("max_shift") or MAX_SHIFT_PX))
+        map_x, map_y = grid_x - dx, grid_y - dy
+        # 后一步在 p 处取样 p-d，再由前面各步决定该处的来源。
+        total_x = dx + cv2.remap(total_x, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        total_y = dy + cv2.remap(total_y, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return total_x, total_y
+
+
+def stabilize_residual(residual, size: tuple[int, int]) -> dict | None:
+    """把残差链精确合成为一张位移场，并限制局部应变。
+
+    合成按施加顺序追踪取样坐标，几何与逐步重采样一致，但正式影像只重采样一次，
+    不会因为多步双线性插值变糊。应变超限处向位移较小的一侧收，不带动原本没有位移的区域。
+    合成后仍超过 MAX_SHIFT_PX 的位置是行驶车辆一类的运动目标，不按它搬动静止地物。
+    """
+    import cv2
+
+    steps = list(_iter_residual_steps(residual))
+    if not steps:
+        return None
+    w, h = size
+    total_x, total_y = trace_residual(steps, size)
+    ramp = max(max(w / np.shape(grid["dx"])[1], h / np.shape(grid["dx"])[0]) for grid in steps)
+    total_x, total_y = _drop_moving(total_x, total_y, int(np.ceil(ramp)))
+    cols = max(MIN_GRID_COLS, int(round(w / STABLE_CELL_PX)))
+    rows = max(MIN_GRID_ROWS, int(round(h / STABLE_CELL_PX)))
+    cell = (h / rows, w / cols)
+    dx = _limit_strain(cv2.resize(total_x, (cols, rows), interpolation=cv2.INTER_AREA), cell)
+    dy = _limit_strain(cv2.resize(total_y, (cols, rows), interpolation=cv2.INTER_AREA), cell)
+    peak = float(np.hypot(dx, dy).max())
+    if peak < 1e-3:
+        return None
+    return {"dx": dx, "dy": dy, "max_shift": peak + 1e-3}
+
+
+def keep_residual_without_reopening(
+    reference: np.ndarray,
+    image: np.ndarray,
+    residual,
+    size: tuple[int, int],
+    *,
+    either_direction: bool = False,
+):
+    """应变约束后如果确认窗变多，或已经收回的窗口重新超过 2 px，就保留纠正前的残差。"""
+    if residual is None:
+        return None
+    stable = stabilize_residual(residual, size)
+    before = apply_residual_chain(np.asarray(image, np.float32), residual)
+    after = np.asarray(image, np.float32) if stable is None else apply_residual_chain(np.asarray(image, np.float32), stable)
+    report = _pair_window_report if either_direction else _small_window_report
+    before_report = report(reference, before, size)
+    after_report = report(reference, after, size)
+    before_n = int(before_report.get("confirmed_over_2px") or 0)
+    after_n = int(after_report.get("confirmed_over_2px") or 0)
+    if stable is None or after_n > before_n:
+        return residual
+    old = {(int(x), int(y)) for x, y, *_ in before_report.get("confirmed_centers") or []}
+    for x, y, *_ in after_report.get("confirmed_centers") or []:
+        if not any(abs(int(x) - ox) <= LOCAL_WINDOW_STEP and abs(int(y) - oy) <= LOCAL_WINDOW_STEP for ox, oy in old):
+            return residual
+    before_map = _window_ncc_map(reference, before, size)
+    if not _correction_keeps_aligned_windows(
+        reference, before, after, size, before_map=before_map, after_centers=after_report.get("confirmed_centers")
+    ):
+        return residual
+    return stable
+
+
+def _drop_moving(dx: np.ndarray, dy: np.ndarray, ramp: int) -> tuple[np.ndarray, np.ndarray]:
+    """去掉运动目标的位移及其插值过渡带，换成最近静止地物的位移。"""
+    import cv2
+
+    moving = (np.hypot(dx, dy) > MAX_SHIFT_PX).astype(np.uint8)
+    if not moving.any():
+        return dx, dy
+    side = 2 * ramp + 1
+    moving = cv2.dilate(moving, np.ones((side, side), np.uint8))
+    still = np.flatnonzero(moving == 0)
+    if not still.size:
+        return np.zeros_like(dx), np.zeros_like(dy)
+    _dist, labels = cv2.distanceTransformWithLabels(moving, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    source = np.zeros(int(labels.max()) + 1, np.int64)
+    source[labels.ravel()[still]] = still
+    nearest = source[labels]
+    return dx.ravel()[nearest], dy.ravel()[nearest]
+
+
+def _limit_strain(values: np.ndarray, cell: tuple[float, float]) -> np.ndarray:
+    """在不放大任何位移的前提下，把相邻格子的位移差压到应变上限以内。"""
+
+    def _erode(field: np.ndarray) -> np.ndarray:
+        out = field.copy()
+        for _ in range(sum(field.shape)):
+            prev = out.copy()
+            for axis, length in enumerate(cell):
+                step = MAX_RESIDUAL_STRAIN * length
+                for order in (1, -1):
+                    view = np.moveaxis(out, axis, 0)[::order]
+                    for i in range(1, view.shape[0]):
+                        np.minimum(view[i], view[i - 1] + step, out=view[i])
+            if np.array_equal(prev, out):
+                break
+        return out
+
+    values = np.asarray(values, np.float32)
+    return _erode(np.maximum(values, 0.0)) - _erode(np.maximum(-values, 0.0))
+
+
 def compose_residual(base: dict | None, extra: dict | None) -> dict | None:
     """把后一次残差叠加到已有残差上。两次修正作用在同一目标像方。"""
     import cv2
@@ -337,8 +470,14 @@ def _band_remaining(reference: np.ndarray, warped: np.ndarray, size: tuple[int, 
 def _cluster_measure(reference: np.ndarray, warped: np.ndarray):
     import cv2
 
+    from ms_mosaic.band_alignment_qa import prepare_alignment_pair
+
     a = np.nan_to_num(np.asarray(reference, np.float32), nan=0.0)
     b = np.nan_to_num(np.asarray(warped, np.float32), nan=0.0)
+    prepared = prepare_alignment_pair(a, b)
+    if prepared is None:
+        return None
+    a, b = prepared
     if a.size < 64 or b.shape != a.shape or float(a.std()) < 1.0 or float(b.std()) < 1.0:
         return None
     ga = cv2.magnitude(cv2.Sobel(a, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(a, cv2.CV_32F, 0, 1, ksize=3))
@@ -367,7 +506,33 @@ def _cluster_measure(reference: np.ndarray, warped: np.ndarray):
         return None
     if shift > CLUSTER_MAX_SHIFT_PX and float(score) < 0.45:
         return None
+    if not _shift_supported(a, b, 0.5 * (float(dx) + ndx), 0.5 * (float(dy) + ndy)):
+        return None
     return 0.5 * (float(dx) + ndx), 0.5 * (float(dy) + ndy)
+
+
+def _shift_supported(reference: np.ndarray, warped: np.ndarray, dx: float, dy: float) -> bool:
+    """大于 1 px 的位移要搬动像元，必须排除光谱反差翻转造成的假峰。"""
+    from ms_mosaic.band_alignment_qa import (
+        FEATURE_AGREE_PX,
+        REVIEW_SHIFT,
+        _feature_shift,
+        _signed_peak,
+        is_shift_supported,
+    )
+
+    if float(np.hypot(dx, dy)) <= REVIEW_SHIFT or is_shift_supported(reference, warped, dx, dy):
+        return True
+    # 带符号相关为正说明不是反差翻转。峰位略偏时，只要特征点幅度与互相关一致，仍按真实错位纠正。
+    score, _px, _py = _signed_peak(reference, warped, dx, dy)
+    if score <= 0:
+        return False
+    feature_shift, _n = _feature_shift(reference, warped)
+    return (
+        feature_shift is not None
+        and float(feature_shift) > 2.0
+        and abs(float(feature_shift) - float(np.hypot(dx, dy))) <= FEATURE_AGREE_PX
+    )
 
 
 def _cluster_local_shift(reference: np.ndarray, warped: np.ndarray):
@@ -435,11 +600,9 @@ def _phase_pair_p95(a: np.ndarray, b: np.ndarray, size: tuple[int, int]) -> floa
     """用正式验收同一套相位窗口估计一对影像的 P95 偏差。"""
     from ms_mosaic.band_alignment_qa import (
         MIN_RESPONSE,
-        MIN_VALID,
         WINDOW,
+        prepare_alignment_pair,
         _phase_shift,
-        _structure_ok,
-        _valid_fraction,
         _window_origins,
     )
 
@@ -455,10 +618,10 @@ def _phase_pair_p95(a: np.ndarray, b: np.ndarray, size: tuple[int, int]) -> floa
     for x, y in _window_origins(height, width, win):
         wa = left[y : y + win, x : x + win]
         wb = right[y : y + win, x : x + win]
-        if _valid_fraction(wa) < MIN_VALID or _valid_fraction(wb) < MIN_VALID:
+        prepared = prepare_alignment_pair(wa, wb)
+        if prepared is None:
             continue
-        if not _structure_ok(wa) or not _structure_ok(wb):
-            continue
+        wa, wb = prepared
         dx, dy, response = _phase_shift(wa, wb)
         if response < MIN_RESPONSE:
             continue
@@ -918,11 +1081,9 @@ def _official_band_grid(reference: np.ndarray, image: np.ndarray, size: tuple[in
     """用正式验收同一套 384 窗口估计平滑残差。96 像素格子会漏掉部分亚像素系统偏差。"""
     from ms_mosaic.band_alignment_qa import (
         MIN_RESPONSE,
-        MIN_VALID,
         WINDOW,
+        prepare_alignment_pair,
         _phase_shift,
-        _structure_ok,
-        _valid_fraction,
         _window_origins,
     )
 
@@ -942,10 +1103,10 @@ def _official_band_grid(reference: np.ndarray, image: np.ndarray, size: tuple[in
     for x, y in _window_origins(height, width, win):
         wa = left[y : y + win, x : x + win]
         wb = right[y : y + win, x : x + win]
-        if _valid_fraction(wa) < MIN_VALID or _valid_fraction(wb) < MIN_VALID:
+        prepared = prepare_alignment_pair(wa, wb)
+        if prepared is None:
             continue
-        if not _structure_ok(wa) or not _structure_ok(wb):
-            continue
+        wa, wb = prepared
         sx, sy, response = _phase_shift(wa, wb)
         if response < MIN_RESPONSE:
             continue
@@ -1280,6 +1441,8 @@ def _measure_shift(reference: np.ndarray, warped: np.ndarray) -> tuple[float, fl
         return None
     if shift > MAX_SHIFT_PX and (float(score) < MIN_LARGE_CORR_NCC or float(response) < MIN_LARGE_CORR_RESPONSE):
         return None
+    if not _shift_supported(a, b, 0.5 * (float(dx) + ndx), 0.5 * (float(dy) + ndy)):
+        return None
     return 0.5 * (float(dx) + ndx), 0.5 * (float(dy) + ndy)
 
 
@@ -1440,17 +1603,15 @@ def _small_window_report(reference: np.ndarray, warped: np.ndarray, size: tuple[
     """用与成果 QA 相同的 128 窗口检查局部确认错位。"""
     from ms_mosaic.band_alignment_qa import (
         LOW_RESPONSE_FLOOR,
-        MIN_NCC_SCORE,
         MIN_RESPONSE,
-        MIN_VALID,
         REVIEW_SHIFT,
+        prepare_alignment_pair,
         _feature_shift,
         _ncc_shift,
         _phase_shift,
-        _structure_ok,
-        _valid_fraction,
         _window_origins,
         is_confirmed_shift,
+        shift_improves_signed_alignment,
     )
 
     left = np.nan_to_num(_gray_image(reference), nan=0.0)
@@ -1458,18 +1619,19 @@ def _small_window_report(reference: np.ndarray, warped: np.ndarray, size: tuple[
     height, width = left.shape
     win = LOCAL_WINDOW_PX if min(height, width) >= LOCAL_WINDOW_PX else min(height, width)
     confirmed = 0
+    unsupported = 0
     max_confirmed = 0.0
     values = []
     centers = []
     if win < 64 or right.shape != left.shape:
-        return {"confirmed_over_2px": 0, "max_confirmed_px": 0.0, "count": 0, "p95": None}
+        return {"confirmed_over_2px": 0, "unsupported_over_2px": 0, "max_confirmed_px": 0.0, "count": 0, "p95": None}
     for x, y in _window_origins(height, width, win, LOCAL_WINDOW_STEP):
         wa = left[y : y + win, x : x + win]
         wb = right[y : y + win, x : x + win]
-        if _valid_fraction(wa) < MIN_VALID or _valid_fraction(wb) < MIN_VALID:
+        prepared = prepare_alignment_pair(wa, wb)
+        if prepared is None:
             continue
-        if not _structure_ok(wa) or not _structure_ok(wb):
-            continue
+        wa, wb = prepared
         dx, dy, response = _phase_shift(wa, wb)
         low_response = response < MIN_RESPONSE
         if low_response and response < LOW_RESPONSE_FLOOR:
@@ -1480,7 +1642,8 @@ def _small_window_report(reference: np.ndarray, warped: np.ndarray, size: tuple[
         if low_response or shift > REVIEW_SHIFT:
             ncc_shift, ncc_score, ncc_dx, ncc_dy = _ncc_shift(wa, wb, radius=LOCAL_NCC_RADIUS)
             feature_shift, feature_n = _feature_shift(wa, wb)
-        if low_response and ncc_score < MIN_NCC_SCORE:
+        # 低响应窗口仍走确认规则。0.45 会把互相关和特征点已经一致的错位提前丢掉。
+        if low_response and ncc_score < 0.30:
             continue
         if not low_response:
             values.append(shift)
@@ -1499,12 +1662,19 @@ def _small_window_report(reference: np.ndarray, warped: np.ndarray, size: tuple[
             "phase_response": response,
         }
         if is_confirmed_shift(item) and ncc_shift > 2.0:
+            # 反差翻转的窗口不能驱动纠正，也不能拦住正确的纠正；单独计数，不从报告里隐去。
+            if not _shift_supported(wa, wb, ncc_dx, ncc_dy):
+                unsupported += 1
+                continue
+            if not shift_improves_signed_alignment(wa, wb, ncc_dx, ncc_dy):
+                continue
             confirmed += 1
             max_confirmed = max(max_confirmed, float(ncc_shift), shift)
             centers.append((x, y, float(ncc_shift)))
     p95 = float(np.percentile(values, 95)) if len(values) >= 3 else None
     return {
         "confirmed_over_2px": confirmed,
+        "unsupported_over_2px": unsupported,
         "max_confirmed_px": max_confirmed,
         "count": len(values),
         "p95": p95,
@@ -1521,6 +1691,9 @@ def _pair_window_report(reference: np.ndarray, image: np.ndarray, size: tuple[in
     centers = list(forward.get("confirmed_centers") or []) + list(backward.get("confirmed_centers") or [])
     return {
         "confirmed_over_2px": confirmed,
+        "unsupported_over_2px": max(
+            int(forward.get("unsupported_over_2px") or 0), int(backward.get("unsupported_over_2px") or 0)
+        ),
         "max_confirmed_px": max_confirmed,
         "count": min(int(forward.get("count") or 0), int(backward.get("count") or 0)),
         "p95": forward.get("p95"),
@@ -1549,13 +1722,13 @@ def _window_shift_sample(
     """测量一个窗口的局部位移。必要时改用反方向，并把位移符号翻回当前影像。"""
     from ms_mosaic.band_alignment_qa import (
         LOW_RESPONSE_FLOOR,
-        MIN_NCC_SCORE,
         MIN_RESPONSE,
         REVIEW_SHIFT,
         _feature_shift,
         _ncc_shift,
         _phase_shift,
         is_confirmed_shift,
+        shift_improves_signed_alignment,
     )
 
     def _measure(left: np.ndarray, right: np.ndarray):
@@ -1565,8 +1738,6 @@ def _window_shift_sample(
             return None
         ncc_shift, ncc_score, ncc_dx, ncc_dy = _ncc_shift(left, right, radius=LOCAL_NCC_RADIUS)
         if ncc_score < 0.30:
-            return None
-        if low_response and ncc_score < MIN_NCC_SCORE:
             return None
         if not low_response and (abs(ncc_dx - sx) > 1.5 or abs(ncc_dy - sy) > 1.5):
             return None
@@ -1592,6 +1763,10 @@ def _window_shift_sample(
                 return None
         elif ncc_score < CLUSTER_MIN_NCC:
             return None
+        if not _shift_supported(left, right, ncc_dx, ncc_dy):
+            return None
+        if (confirmed_only or mag > 2.0) and not shift_improves_signed_alignment(left, right, ncc_dx, ncc_dy):
+            return None
         if low_response:
             return float(ncc_dx), float(ncc_dy)
         return 0.5 * (sx + ncc_dx), 0.5 * (sy + ncc_dy)
@@ -1605,6 +1780,22 @@ def _window_shift_sample(
     return -float(reverse[0]), -float(reverse[1])
 
 
+def _window_looks_aligned(left: np.ndarray, right: np.ndarray, *, either_direction: bool = False) -> bool:
+    """窗口已经落在 2 px 内时，确认窗收尾不能再按邻窗的大位移搬动它。"""
+    from ms_mosaic.band_alignment_qa import MIN_RESPONSE, _ncc_shift, _phase_shift
+
+    def _aligned(a: np.ndarray, b: np.ndarray) -> bool:
+        dx, dy, response = _phase_shift(a, b)
+        if response >= MIN_RESPONSE and float(np.hypot(dx, dy)) <= 1.0:
+            return True
+        ncc_shift, ncc_score, _nx, _ny = _ncc_shift(a, b, radius=LOCAL_NCC_RADIUS)
+        return ncc_score >= 0.30 and float(ncc_shift) <= 2.0
+
+    if _aligned(left, right):
+        return True
+    return bool(either_direction and _aligned(right, left))
+
+
 def _small_window_grid(
     reference: np.ndarray,
     image: np.ndarray,
@@ -1616,9 +1807,7 @@ def _small_window_grid(
 ) -> dict | None:
     """按 128 窗口估计局部残差，允许纠正 3 px 以上且邻近一致的位移。"""
     from ms_mosaic.band_alignment_qa import (
-        MIN_VALID,
-        _structure_ok,
-        _valid_fraction,
+        prepare_alignment_pair,
         _window_origins,
     )
 
@@ -1634,24 +1823,28 @@ def _small_window_grid(
     if win < 64:
         return None
     samples = [[[] for _ in range(cols)] for _ in range(rows)]
+    confirmed_dist = np.full((rows, cols), np.inf, np.float32)
+    aligned_dist = np.full((rows, cols), np.inf, np.float32)
     used = 0
     for x, y in _window_origins(height, width, win, LOCAL_WINDOW_STEP):
         wa = left[y : y + win, x : x + win]
         wb = right[y : y + win, x : x + win]
-        if _valid_fraction(wa) < MIN_VALID or _valid_fraction(wb) < MIN_VALID:
+        prepared = prepare_alignment_pair(wa, wb)
+        if prepared is None:
             continue
-        if not _structure_ok(wa) or not _structure_ok(wb):
-            continue
+        wa, wb = prepared
         sample = _window_shift_sample(
             wa, wb, either_direction=either_direction, confirmed_only=confirmed_only
         )
-        if sample is None:
+        aligned = sample is None and confirmed_only and _window_looks_aligned(
+            wa, wb, either_direction=either_direction
+        )
+        if sample is None and not aligned:
             continue
-        if tight:
-            col = min(cols - 1, max(0, int((x + win / 2.0) / max(width, 1) * cols)))
-            row = min(rows - 1, max(0, int((y + win / 2.0) / max(height, 1) * rows)))
-            samples[row][col].append(sample)
-            continue
+        wx = x + win / 2.0
+        wy = y + win / 2.0
+        # 128 窗口要盖住多个 32 px 格子才能真正搬动。只改中心格会留下确认错位。
+        # 确认窗收尾时，离对齐窗口更近的格子不能跟着邻窗的大位移走。
         for row in range(rows):
             cy = (row + 0.5) * height / rows
             if cy < y or cy >= y + win:
@@ -1660,11 +1853,18 @@ def _small_window_grid(
                 cx = (col + 0.5) * width / cols
                 if cx < x or cx >= x + win:
                     continue
-                samples[row][col].append(sample)
+                dist = float(np.hypot(cx - wx, cy - wy))
+                if sample is not None:
+                    samples[row][col].append(sample)
+                    confirmed_dist[row, col] = min(float(confirmed_dist[row, col]), dist)
+                elif aligned:
+                    aligned_dist[row, col] = min(float(aligned_dist[row, col]), dist)
     for row in range(rows):
         for col in range(cols):
             items = samples[row][col]
             if not items:
+                continue
+            if confirmed_only and aligned_dist[row, col] < confirmed_dist[row, col]:
                 continue
             arr = np.asarray(items, float)
             med = np.median(arr, axis=0)
@@ -1685,6 +1885,93 @@ def _small_window_grid(
     dy = np.nan_to_num(dy, nan=0.0)
     dx, dy = _cap_shift(dx, dy, LOCAL_MAX_SHIFT_PX)
     return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": LOCAL_MAX_SHIFT_PX}
+
+
+def _window_ncc_map(reference: np.ndarray, image: np.ndarray, size: tuple[int, int]) -> dict[tuple[int, int], tuple[float, float]]:
+    """每个有效 128 窗口的互相关位移和分数，供纠正后回测原先已经收回的窗口。"""
+    from ms_mosaic.band_alignment_qa import (
+        MIN_RESPONSE,
+        prepare_alignment_pair,
+        _ncc_shift,
+        _phase_shift,
+        _window_origins,
+    )
+
+    left = np.nan_to_num(_gray_image(reference), nan=0.0)
+    right = np.nan_to_num(_gray_image(image), nan=0.0)
+    height, width = left.shape
+    win = LOCAL_WINDOW_PX if min(height, width) >= LOCAL_WINDOW_PX else min(height, width)
+    out: dict[tuple[int, int], tuple[float, float]] = {}
+    if win < 64 or right.shape != left.shape:
+        return out
+    for x, y in _window_origins(height, width, win, LOCAL_WINDOW_STEP):
+        wa = left[y : y + win, x : x + win]
+        wb = right[y : y + win, x : x + win]
+        prepared = prepare_alignment_pair(wa, wb)
+        if prepared is None:
+            continue
+        wa, wb = prepared
+        dx, dy, response = _phase_shift(wa, wb)
+        phase = float(np.hypot(dx, dy))
+        # 相位已经落在 1 px 内的窗口不必再做互相关。回测只关心原先不超过 2 px 的窗口有没有被拉开。
+        if response >= MIN_RESPONSE and phase <= 1.0:
+            out[(x, y)] = (phase, 1.0)
+            continue
+        ncc_shift, ncc_score, _nx, _ny = _ncc_shift(wa, wb, radius=LOCAL_NCC_RADIUS)
+        out[(x, y)] = (float(ncc_shift), float(ncc_score))
+    return out
+
+
+def _correction_keeps_aligned_windows(
+    reference: np.ndarray,
+    before: np.ndarray,
+    after: np.ndarray,
+    size: tuple[int, int],
+    *,
+    before_map: dict | None = None,
+    after_centers=None,
+) -> bool:
+    """原先不超过 2 px 的窗口，纠正后不能再被确认拉开。确认数下降也不能掩盖这种回退。"""
+    previous = before_map if before_map is not None else _window_ncc_map(reference, before, size)
+    current = _window_ncc_map(reference, after, size)
+    confirmed = [(int(x), int(y)) for x, y, *_ in after_centers or []]
+    for (x, y), (shift, _score) in previous.items():
+        if shift > 2.0:
+            continue
+        measured = current.get((x, y))
+        if measured is None:
+            continue
+        after_shift, after_score = measured
+        pulled = after_shift > 2.0 and (
+            after_score >= 0.30 or (after_shift >= shift + 1.0 and after_score >= 0.28)
+        )
+        if not pulled:
+            continue
+        # 没有特征点支持的互相关峰不能单独拦住纠正；成果确认仍要求特征点一致。
+        if after_centers is None or any(
+            abs(x - cx) <= LOCAL_WINDOW_STEP and abs(y - cy) <= LOCAL_WINDOW_STEP for cx, cy in confirmed
+        ):
+            return False
+    return True
+
+
+def _trial_residuals(candidates: list, size: tuple[int, int]) -> list:
+    """先试受应变约束的位移场，再试原始局部场。前者少撕开邻窗，后者才能收回陡的局部错位。"""
+    trials = []
+    seen = set()
+    for grid in candidates:
+        if grid is None:
+            continue
+        stable = stabilize_residual(grid, size)
+        for item in (stable, grid):
+            if item is None:
+                continue
+            key = id(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            trials.append(item)
+    return trials
 
 
 def _median_ncc_at(reference: np.ndarray, image: np.ndarray, centers) -> float | None:
@@ -1710,6 +1997,11 @@ def _median_ncc_at(reference: np.ndarray, image: np.ndarray, centers) -> float |
 def _report_improved(before: dict, after: dict, *, before_track: float | None = None, after_track: float | None = None) -> bool:
     if before_track is not None and after_track is not None and after_track > before_track - 0.5:
         return False
+    # 确认数下降也不能接受：已经收回的窗口不能被重新拉开，也不能新出现确认错位。
+    old = {(int(x), int(y)) for x, y, *_ in before.get("confirmed_centers") or []}
+    for x, y, *_ in after.get("confirmed_centers") or []:
+        if not any(abs(int(x) - ox) <= LOCAL_WINDOW_STEP and abs(int(y) - oy) <= LOCAL_WINDOW_STEP for ox, oy in old):
+            return False
     before_n = int(before.get("confirmed_over_2px") or 0)
     after_n = int(after.get("confirmed_over_2px") or 0)
     if after_n < before_n:
@@ -1717,10 +2009,17 @@ def _report_improved(before: dict, after: dict, *, before_track: float | None = 
     return after_n == before_n and float(after.get("max_confirmed_px") or 0.0) < float(before.get("max_confirmed_px") or 0.0) - 0.3
 
 
-def _cleanup_confirmed_leftover(reference: np.ndarray, image: np.ndarray, size: tuple[int, int], before: dict):
+def _cleanup_confirmed_leftover(
+    reference: np.ndarray,
+    image: np.ndarray,
+    size: tuple[int, int],
+    before: dict,
+    original: np.ndarray | None = None,
+):
     """大位移铺开后，用确认窗口收尾，避免半窗边缘留下新的确认错位。"""
     steps = []
     current = np.asarray(image, np.float32)
+    baseline = current if original is None else np.asarray(original, np.float32)
     for _ in range(5):
         tight = _small_window_grid(reference, current, size, tight=True, either_direction=True, confirmed_only=True)
         if tight is None:
@@ -1728,7 +2027,14 @@ def _cleanup_confirmed_leftover(reference: np.ndarray, image: np.ndarray, size: 
         current = apply_residual(current, tight)
         steps.append(tight)
         after = _pair_window_report(reference, current, size)
-        if _report_improved(before, after):
+        # 与 Color 主循环同一套回测：没有特征点支持的互相关峰不能单独拦住收尾。
+        if _report_improved(before, after) and _correction_keeps_aligned_windows(
+            reference,
+            baseline,
+            current,
+            size,
+            after_centers=after.get("confirmed_centers"),
+        ):
             return steps, current
     return None
 
@@ -1766,6 +2072,8 @@ def _local_small_window_pass(images: dict, ref: str, size: tuple[int, int], stor
                 candidates.append(leftover)
             if confirmed is not None:
                 candidates.append(confirmed)
+            candidates = _trial_residuals(candidates, size)
+            before_map = _window_ncc_map(images[ref], images[band], size)
             for candidate in candidates:
                 corrected = {item: apply_residual(images[item], candidate) for item in group}
                 before = _pair_window_report(images[ref], images[band], size)
@@ -1774,8 +2082,11 @@ def _local_small_window_pass(images: dict, ref: str, size: tuple[int, int], stor
                 after = _pair_window_report(images[ref], corrected[band], size)
                 after_track = _median_ncc_at(images[ref], corrected[band], centers)
                 accepted_steps = [candidate]
-                if not _report_improved(before, after, before_track=before_track, after_track=after_track):
-                    cleaned = _cleanup_confirmed_leftover(images[ref], corrected[band], size, before)
+                kept = _correction_keeps_aligned_windows(
+                    images[ref], images[band], corrected[band], size, before_map=before_map
+                )
+                if not kept or not _report_improved(before, after, before_track=before_track, after_track=after_track):
+                    cleaned = _cleanup_confirmed_leftover(images[ref], corrected[band], size, before, images[band])
                     if cleaned is None:
                         continue
                     extra_steps, cleaned_band = cleaned
@@ -1783,6 +2094,10 @@ def _local_small_window_pass(images: dict, ref: str, size: tuple[int, int], stor
                     corrected = {item: apply_residual_chain(images[item], accepted_steps) for item in group}
                     after = _pair_window_report(images[ref], corrected[band], size)
                     after_track = _median_ncc_at(images[ref], corrected[band], centers)
+                    if not _correction_keeps_aligned_windows(
+                        images[ref], images[band], corrected[band], size, before_map=before_map
+                    ):
+                        continue
                     if not _report_improved(before, after, before_track=before_track, after_track=after_track):
                         continue
                 blocked = False
@@ -1847,7 +2162,9 @@ def _local_adjacent_small_window_pass(images: dict, ref: str, size: tuple[int, i
                 grid = _small_window_grid(images[anchor], images[band], size, **kwargs)
                 if grid is not None:
                     candidates.append(grid)
+            candidates = _trial_residuals(candidates, size)
             chosen = None
+            before_map = _window_ncc_map(images[left], images[right], size)
             for candidate in candidates:
                 corrected = {item: apply_residual(images[item], candidate) for item in group}
                 before = _pair_window_report(images[left], images[right], size)
@@ -1863,6 +2180,18 @@ def _local_adjacent_small_window_pass(images: dict, ref: str, size: tuple[int, i
                     corrected.get(right, images[right]),
                     centers,
                 )
+                if not _correction_keeps_aligned_windows(
+                    images[left],
+                    images[right],
+                    corrected.get(right, images[right]) if band == right else images[right],
+                    size,
+                    before_map=before_map,
+                ):
+                    continue
+                if band == left and not _correction_keeps_aligned_windows(
+                    images[right], images[left], corrected.get(left, images[left]), size
+                ):
+                    continue
                 if not _report_improved(before, after, before_track=before_track, after_track=after_track):
                     continue
                 blocked = False
@@ -1912,9 +2241,11 @@ def refine_color_local_residual(
         confirmed = _small_window_grid(color, src, size, either_direction=True, confirmed_only=True)
         if confirmed is not None:
             candidates.append(confirmed)
+        candidates = _trial_residuals(candidates, size)
         if not candidates:
             break
         before = _pair_window_report(color, src, size)
+        before_map = _window_ncc_map(color, src, size)
         centers = before.get("confirmed_centers") or []
         before_track = _median_ncc_at(color, src, centers)
         accepted = None
@@ -1923,14 +2254,22 @@ def refine_color_local_residual(
             after = _pair_window_report(color, corrected, size)
             after_track = _median_ncc_at(color, corrected, centers)
             accepted_steps = [candidate]
-            if not _report_improved(before, after, before_track=before_track, after_track=after_track):
-                cleaned = _cleanup_confirmed_leftover(color, corrected, size, before)
+            kept = _correction_keeps_aligned_windows(
+                color, src, corrected, size, before_map=before_map, after_centers=after.get("confirmed_centers")
+            )
+            improved = _report_improved(before, after, before_track=before_track, after_track=after_track)
+            if not kept or not improved:
+                cleaned = _cleanup_confirmed_leftover(color, corrected, size, before, src)
                 if cleaned is None:
                     continue
                 extra_steps, corrected = cleaned
                 accepted_steps.extend(extra_steps)
                 after = _pair_window_report(color, corrected, size)
                 after_track = _median_ncc_at(color, corrected, centers)
+                if not _correction_keeps_aligned_windows(
+                    color, src, corrected, size, before_map=before_map, after_centers=after.get("confirmed_centers")
+                ):
+                    continue
                 if not _report_improved(before, after, before_track=before_track, after_track=after_track):
                     continue
             accepted = (accepted_steps, corrected)
@@ -1944,6 +2283,161 @@ def refine_color_local_residual(
     if len(steps) == 1:
         return steps[0]
     return steps
+
+
+def _signed_subpixel(a: np.ndarray, b: np.ndarray) -> tuple[float, float] | None:
+    """b 需要移动多少才与 a 重合。只认明暗同向、相关足够高、峰不在搜索边界的结果。"""
+    import cv2
+
+    r = SUBPIXEL_RADIUS
+    template = b[r:-r, r:-r]
+    if float(template.std()) < 1e-6 or float(a.std()) < 1e-6:
+        return None
+    scores = cv2.matchTemplate(a, template, cv2.TM_CCOEFF_NORMED)
+    row, col = np.unravel_index(int(np.argmax(scores)), scores.shape)
+    if scores[row, col] < SUBPIXEL_MIN_SCORE or not (0 < row < 2 * r and 0 < col < 2 * r):
+        return None
+
+    def _vertex(low: float, mid: float, high: float) -> float:
+        curve = low - 2 * mid + high
+        return 0.0 if curve >= -1e-9 else float(np.clip(0.5 * (low - high) / curve, -0.5, 0.5))
+
+    fx = _vertex(scores[row, col - 1], scores[row, col], scores[row, col + 1])
+    fy = _vertex(scores[row - 1, col], scores[row, col], scores[row + 1, col])
+    return float(col - r + fx), float(row - r + fy)
+
+
+def _subpixel_field(reference: np.ndarray, image: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    """按网格测量剩余位移，返回 (rows, cols, 2)，测不准的格子为 nan。格心与残差网格一致。"""
+    import cv2
+
+    def _detail(values):
+        valid = np.isfinite(values) & (values > 0)
+        fill = float(np.median(values[valid])) if valid.any() else 0.0
+        logged = np.log1p(np.where(valid, values, fill)).astype(np.float32)
+        return cv2.GaussianBlur(logged, (0, 0), 1.0), valid
+
+    w, h = size
+    left, left_ok = _detail(reference)
+    right, right_ok = _detail(image)
+    ok = left_ok & right_ok
+    rows, cols = max(h // SUBPIXEL_STEP_PX, 1), max(w // SUBPIXEL_STEP_PX, 1)
+    field = np.full((rows, cols, 2), np.nan, np.float32)
+    half = SUBPIXEL_WINDOW_PX // 2
+    for row in range(rows):
+        y = int((row + 0.5) * h / rows) - half
+        for col in range(cols):
+            x = int((col + 0.5) * w / cols) - half
+            if y < 0 or x < 0 or y + 2 * half > h or x + 2 * half > w:
+                continue
+            box = (slice(y, y + 2 * half), slice(x, x + 2 * half))
+            if ok[box].mean() < 0.98:
+                continue
+            shift = _signed_subpixel(left[box], right[box])
+            if shift is not None:
+                field[row, col] = shift
+    return field
+
+
+def _consistent_field(field: np.ndarray) -> np.ndarray:
+    """去掉与周围多数窗口不一致的格子：行驶车辆、重复纹理都是孤立的。"""
+    out = np.full_like(field, np.nan)
+    rows, cols = field.shape[:2]
+    for row, col in zip(*np.nonzero(np.isfinite(field[..., 0]))):
+        near = field[max(row - 2, 0) : row + 3, max(col - 2, 0) : col + 3].reshape(-1, 2)
+        near = near[np.isfinite(near[:, 0])]
+        if len(near) < 5:
+            continue
+        if float(np.hypot(*(field[row, col] - np.median(near, axis=0)))) <= SUBPIXEL_AGREE_PX:
+            out[row, col] = field[row, col]
+    return out
+
+
+def _subpixel_grid(field: np.ndarray) -> dict | None:
+    """按有效格子加权平滑成残差网格；离控制点远的地方衰减到 0，不外推。"""
+    from scipy.ndimage import gaussian_filter
+
+    known = np.isfinite(field[..., 0])
+    if int(known.sum()) < MIN_CORR_CELLS:
+        return None
+    weight = gaussian_filter(known.astype(np.float32), 0.8, mode="nearest")
+    trust = np.clip(weight / 0.25, 0.0, 1.0)
+    dx, dy = (
+        gaussian_filter(np.where(known, field[..., k], 0.0), 0.8, mode="nearest") / np.maximum(weight, 1e-3) * trust
+        for k in (0, 1)
+    )
+    peak = float(np.hypot(dx, dy).max())
+    return {"dx": dx.astype(np.float32), "dy": dy.astype(np.float32), "max_shift": peak + 1e-3}
+
+
+def _offset_region(field: np.ndarray) -> np.ndarray | None:
+    """连续偏移达到门槛的格子及其相邻一圈。"""
+    from scipy.ndimage import binary_dilation, label
+
+    over = np.nan_to_num(np.hypot(field[..., 0], field[..., 1]), nan=0.0) >= SUBPIXEL_REGION_PX
+    parts, count = label(over)
+    for k in range(1, count + 1):
+        if int((parts == k).sum()) < MIN_CORR_CELLS:
+            over[parts == k] = False
+    return binary_dilation(over, np.ones((3, 3), bool)) if over.any() else None
+
+
+def refine_subpixel_residual(reference: np.ndarray, warped: np.ndarray, residual, size: tuple[int, int]):
+    """收回大位移门槛以下、但连续成片的剩余偏移。
+
+    只搬动首轮测得连续偏移的区域，其余位置不动。用一半窗口拟合、另一半窗口验收：区域内留出窗口的
+    中位数和 P95 都不得上升，且至少一项明显下降；384 与 128 窗口的相位 P95 不得变差，确认数不得增加，否则保留原残差。返回合成后的单张残差；没有改进时原样返回 residual。
+    """
+    ref = np.asarray(reference, np.float32)
+    raw = np.asarray(warped, np.float32)
+
+    def _spread(field, mask):
+        size_px = np.hypot(field[..., 0], field[..., 1])[mask]
+        return (float(np.median(size_px)), float(np.percentile(size_px, 95)))
+
+    def _not_worse(before, after) -> bool:
+        return before is None or (after is not None and after <= before + SUBPIXEL_MAX_LOSS_PX)
+
+    best = residual
+    region = None
+    for _ in range(3):
+        current = apply_residual_chain(raw, best) if best is not None else raw
+        field = _consistent_field(_subpixel_field(ref, current, size))
+        if region is None:
+            region = _offset_region(field)
+            if region is None:
+                break
+        # 区域外记为“无需移动”，既不搬动也不让平滑把位移带出去。
+        field = np.where(region[..., None], field, 0.0)
+        known = np.isfinite(field[..., 0]) & region
+        rows, cols = np.indices(known.shape)
+        even = (rows + cols) % 2 == 0
+        if int((known & even).sum()) < MIN_HOLDOUT or int((known & ~even).sum()) < MIN_HOLDOUT:
+            break
+        trial = _subpixel_grid(np.where((even | ~region)[..., None], field, np.nan))
+        if trial is None:
+            break
+        after = _subpixel_field(ref, apply_residual(current, trial), size)
+        held = known & ~even & np.isfinite(after[..., 0])
+        if int(held.sum()) < MIN_HOLDOUT:
+            break
+        med0, p950 = _spread(field, held)
+        med1, p951 = _spread(after, held)
+        keep = 1 - SUBPIXEL_MIN_GAIN
+        if p951 > p950 or med1 > med0 or (p951 > p950 * keep and med1 > med0 * keep):
+            break
+        steps = list(_iter_residual_steps(best)) + [_subpixel_grid(field)]
+        candidate = stabilize_residual(steps, size)
+        if candidate is None:
+            break
+        moved = apply_residual(raw, candidate)
+        before, now = _pair_window_report(ref, current, size), _pair_window_report(ref, moved, size)
+        if now["confirmed_over_2px"] > before["confirmed_over_2px"] or not _not_worse(before["p95"], now["p95"]):
+            break
+        if not _not_worse(_pair_p95(ref, current, size), _pair_p95(ref, moved, size)):
+            break
+        best = candidate
+    return best
 
 
 def _sample_grid(grid: np.ndarray, points: np.ndarray, cols: int, rows: int) -> np.ndarray:

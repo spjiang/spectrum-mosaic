@@ -86,6 +86,8 @@ class BandAlignment:
     decisions: dict[str, dict] = field(default_factory=dict)
     low_confidence: int = 0
     residuals: dict[int, dict] = field(default_factory=dict)
+    # 曝光号 → 残差后仍确认不一致的源片范围（Color 像方），正射时优先避让。
+    unstable: dict[int, list] = field(default_factory=dict)
 
     def for_band(self, indices) -> dict[int, tuple]:
         out = {}
@@ -1129,6 +1131,9 @@ def estimate_alignment(
         for shot, paths, chosen, G in residual_jobs:
             residual, cluster, skip_reason, source = residual_results[shot]
             source_small_windows[str(shot)] = source or {}
+            boxes = unstable_boxes(source, align.size)
+            if boxes:
+                align.unstable[int(shot)] = boxes
             max_remain = 0.0
             for stats in (source or {}).values():
                 if isinstance(stats, dict):
@@ -1269,6 +1274,27 @@ def residual_skip_reason(grid, error: str | None, used: bool) -> str | None:
     return "纹理不足或留出验收未通过，跳过局部残差"
 
 
+def _window_list(stats: dict) -> list[tuple[int, int]]:
+    return sorted({(int(x), int(y)) for x, y, _shift in stats.get("confirmed_centers") or []})
+
+
+def unstable_boxes(report: dict | None, size: tuple[int, int]) -> list[tuple[int, int, int, int]]:
+    """残差之后各波段仍确认不一致的源片范围 (x0, y0, x1, y1)，供正射改用别的曝光。
+
+    行驶车辆在各镜头里的位置本来就不同，任何平滑纠正都对不齐。四周多留一个检查步长，
+    盖住车辆在另一个波段里的位置。
+    """
+    from ms_mosaic.band_refinement import LOCAL_WINDOW_PX, LOCAL_WINDOW_STEP
+
+    w, h = size
+    corners = {(x, y) for stats in (report or {}).values() for x, y in stats.get("confirmed_windows") or []}
+    pad = LOCAL_WINDOW_STEP
+    return [
+        (max(x - pad, 0), max(y - pad, 0), min(x + LOCAL_WINDOW_PX + pad, w), min(y + LOCAL_WINDOW_PX + pad, h))
+        for x, y in sorted(corners)
+    ]
+
+
 def inspect_source_alignment(images: dict, ref: str, primary: str) -> dict:
     """源片在单应和残差之后的 128 窗口检查。"""
     from ms_mosaic.band_refinement import _gray_image, _pair_window_report
@@ -1288,9 +1314,11 @@ def inspect_source_alignment(images: dict, ref: str, primary: str) -> dict:
         stats = _pair_window_report(target, warped, size)
         report[band] = {
             "confirmed_over_2px": int(stats.get("confirmed_over_2px") or 0),
+            "unsupported_over_2px": int(stats.get("unsupported_over_2px") or 0),
             "max_confirmed_px": float(stats.get("max_confirmed_px") or 0.0),
             "count": int(stats.get("count") or 0),
             "p95": stats.get("p95"),
+            "confirmed_windows": _window_list(stats),
         }
     if primary in images and primary != ref:
         color = _gray_image(images[primary])
@@ -1298,9 +1326,11 @@ def inspect_source_alignment(images: dict, ref: str, primary: str) -> dict:
             stats = _pair_window_report(color, ref_img, size)
             report[f"{ref}->{primary}"] = {
                 "confirmed_over_2px": int(stats.get("confirmed_over_2px") or 0),
+                "unsupported_over_2px": int(stats.get("unsupported_over_2px") or 0),
                 "max_confirmed_px": float(stats.get("max_confirmed_px") or 0.0),
                 "count": int(stats.get("count") or 0),
                 "p95": stats.get("p95"),
+                "confirmed_windows": _window_list(stats),
             }
             report[primary] = dict(report[f"{ref}->{primary}"])
     from ms_mosaic.band_registry import wavelength_nm
@@ -1319,9 +1349,11 @@ def inspect_source_alignment(images: dict, ref: str, primary: str) -> dict:
         stats = _pair_window_report(left_img, right_img, (left_img.shape[1], left_img.shape[0]))
         report[f"{right}->{left}"] = {
             "confirmed_over_2px": int(stats.get("confirmed_over_2px") or 0),
+            "unsupported_over_2px": int(stats.get("unsupported_over_2px") or 0),
             "max_confirmed_px": float(stats.get("max_confirmed_px") or 0.0),
             "count": int(stats.get("count") or 0),
             "p95": stats.get("p95"),
+            "confirmed_windows": _window_list(stats),
         }
     return report
 
@@ -1333,8 +1365,60 @@ def _shot_residual_worker(job):
         band: (np.asarray(item[0], float), item[1], item[2])
         for band, item in chosen.items()
     }
+    from ms_mosaic.band_refinement import keep_residual_without_reopening, stabilize_residual
+    from ms_mosaic.rawio import read_native
+
     residual, skip_reason = _shot_residual(paths, ref, primary, G, size)
+    # 后续估计、源片报告和正式重采样必须使用同一张位移场。应变约束若拉开已收回窗口，则保留纠正链。
+    if residual is not None and ref in paths and primary in paths:
+        color = np.asarray(read_native(Path(paths[primary])))
+        if color.ndim == 3:
+            color = color[..., 0] * 0.299 + color[..., 1] * 0.587 + color[..., 2] * 0.114
+        ref_img = np.asarray(read_native(Path(paths[ref])))
+        if ref_img.ndim == 2:
+            ref_img = ref_img[None, :, :]
+        else:
+            ref_img = np.moveaxis(ref_img, -1, 0)
+        raw = warp_to_color(ref_img.astype(np.float32), G, size, None)[0]
+        residual = keep_residual_without_reopening(color, raw, residual, size, either_direction=True)
+    else:
+        residual = stabilize_residual(residual, size)
     cluster = _shot_cluster_residual(paths, chosen_np, ref, primary, G, residual, size)
+    if cluster:
+        kept = {}
+        warped = {}
+        if ref in paths:
+            from ms_mosaic.band_refinement import apply_residual_chain
+
+            def _gray(path: str) -> np.ndarray:
+                arr = np.asarray(read_native(Path(path)))
+                if arr.ndim == 3:
+                    arr = arr[..., 0] * 0.299 + arr[..., 1] * 0.587 + arr[..., 2] * 0.114
+                return arr.astype(np.float32)
+
+            try:
+                for band, path in paths.items():
+                    if band == primary:
+                        if band == ref:
+                            warped[band] = _gray(path)
+                        continue
+                    if band not in chosen_np:
+                        continue
+                    H = G @ chosen_np[band][0]
+                    image = warp_to_color(_gray(path)[None, :, :], H / H[2, 2], size, None)[0]
+                    if residual is not None:
+                        image = apply_residual_chain(image, residual)
+                    warped[band] = image
+            except (OSError, ValueError, TypeError, KeyError):
+                warped = {}
+        for band, steps in cluster.items():
+            if ref in warped and band in warped:
+                kept[band] = keep_residual_without_reopening(
+                    warped[ref], warped[band], steps, size, either_direction=True
+                )
+            else:
+                kept[band] = stabilize_residual(steps, size)
+        cluster = {band: grid for band, grid in kept.items() if grid is not None} or None
     source = _shot_source_report(paths, chosen_np, ref, primary, G, residual, cluster, size)
     return shot, residual, cluster, skip_reason, source
 
@@ -1347,8 +1431,10 @@ def _shot_residual(paths: dict, ref: str, primary: str, H: np.ndarray, size: tup
         apply_residual,
         apply_residual_chain,
         fit_residual_grid,
+        keep_residual_without_reopening,
         refine_color_local_residual,
         refine_residual_grid,
+        refine_subpixel_residual,
     )
     from ms_mosaic.rawio import read_native
 
@@ -1374,6 +1460,9 @@ def _shot_residual(paths: dict, ref: str, primary: str, H: np.ndarray, size: tup
         grid = refine_residual_grid(color, warped, grid, size)
         raw = warp_to_color(ref_img.astype(np.float32), H, size, None)[0]
         grid = refine_color_local_residual(color, raw, grid, size)
+        grid = keep_residual_without_reopening(color, raw, grid, size, either_direction=True)
+        grid = refine_subpixel_residual(color, raw, grid, size)
+        grid = keep_residual_without_reopening(color, raw, grid, size, either_direction=True)
     except (OSError, ValueError, TypeError) as exc:
         return grid, residual_skip_reason(grid, str(exc), grid is not None)
     return grid, residual_skip_reason(grid, None, grid is not None)
@@ -1458,21 +1547,27 @@ def _shot_source_report(paths, chosen, ref, primary, G, residual, cluster, size)
 
 
 def warp_to_color(arr: np.ndarray, H: np.ndarray, size: tuple[int, int], residual=None) -> np.ndarray:
-    """(bands, h, w) 原始影像 → Color 像方 float32，像幅外为 nan。"""
+    """(bands, h, w) 原始影像 → Color 像方 float32，像幅外为 nan。
+
+    单应和残差链合成一张取样图后只插值一次。各波段的残差步数不同，逐步插值会让它们糊得不一样。
+    """
     import cv2
 
-    out = np.empty((arr.shape[0], size[1], size[0]), np.float32)
-    for b in range(arr.shape[0]):
-        out[b] = cv2.warpPerspective(
-            arr[b].astype(np.float32),
-            H,
-            size,
-            flags=cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=float("nan"),
-        )
-    if residual is not None:
-        from ms_mosaic.band_refinement import apply_residual_chain
+    from ms_mosaic.band_refinement import _iter_residual_steps, trace_residual
 
-        out = apply_residual_chain(out, residual)
+    out = np.empty((arr.shape[0], size[1], size[0]), np.float32)
+    border = dict(borderMode=cv2.BORDER_CONSTANT, borderValue=float("nan"))
+    if not list(_iter_residual_steps(residual)):
+        for b in range(arr.shape[0]):
+            out[b] = cv2.warpPerspective(arr[b].astype(np.float32), H, size, flags=cv2.INTER_LINEAR, **border)
+        return out
+    dx, dy = trace_residual(residual, size)
+    grid_x, grid_y = np.meshgrid(np.arange(size[0], dtype=np.float64), np.arange(size[1], dtype=np.float64))
+    x, y = grid_x - dx, grid_y - dy
+    inv = np.linalg.inv(np.asarray(H, np.float64))
+    depth = inv[2, 0] * x + inv[2, 1] * y + inv[2, 2]
+    map_x = ((inv[0, 0] * x + inv[0, 1] * y + inv[0, 2]) / depth).astype(np.float32)
+    map_y = ((inv[1, 0] * x + inv[1, 1] * y + inv[1, 2]) / depth).astype(np.float32)
+    for b in range(arr.shape[0]):
+        out[b] = cv2.remap(arr[b].astype(np.float32), map_x, map_y, cv2.INTER_LINEAR, **border)
     return out
